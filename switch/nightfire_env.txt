@@ -53,3 +53,14 @@ NF_CLOCK_FORCE=1
 #RECOMP_NX_PROFILE=1
 # Only from this many seconds after the image starts.
 #RECOMP_NX_PROFILE_AFTER=60
+
+# GL back end bisection (src/nv2a_gl_backend.c). Comma list, or all:
+#   565 (16-bit surfaces in RGBA8), unsync (glBufferSubData, no unsynchronised
+#   maps), pbo (synchronous glReadPixels), bgra (vertex colours swapped on the
+#   CPU), vsh (vertex programs on the CPU), rc (no combiners: stage 0 times
+#   diffuse; implies vsh), clamp (no depth clamp), seamless (no seamless cube
+#   maps), relayout (swizzle relayout on the CPU). YUY2 is always CPU-decoded.
+#RECOMP_GPUBE_SAFE=all
+# 1: glGetError after every clear, draw, flip and sync (first 50 logged),
+# each new texture logged, every [GPUBE] line flushed at once.
+#RECOMP_GPUBE_CHECK=1

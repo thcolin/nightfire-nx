@@ -148,6 +148,7 @@ extern ptrdiff_t g_xbox_mem_offset;
     X(glBindBuffer, PFNGLBINDBUFFERPROC) \
     X(glBindBufferRange, PFNGLBINDBUFFERRANGEPROC) \
     X(glBufferData, PFNGLBUFFERDATAPROC) \
+    X(glBufferSubData, PFNGLBUFFERSUBDATAPROC) \
     X(glMapBufferRange, PFNGLMAPBUFFERRANGEPROC) \
     X(glUnmapBuffer, PFNGLUNMAPBUFFERPROC) \
     X(glGenVertexArrays, PFNGLGENVERTEXARRAYSPROC) \
@@ -177,6 +178,8 @@ extern ptrdiff_t g_xbox_mem_offset;
     X(glDrawArrays, PFNGLDRAWARRAYSPROC) \
     X(glDrawElements, PFNGLDRAWELEMENTSPROC)
 
+static void glog(const char *fmt, ...);
+
 #ifdef __APPLE__
 static int gl_load(void) { return 1; }
 #else
@@ -189,7 +192,7 @@ static int gl_load(void)
     int ok = 1;
 #define GL_LOAD(name, type) \
     if (!(name = (type)nf_gl_proc(#name))) { \
-        fprintf(stderr, "[GPUBE] no %s\n", #name); \
+        glog("[GPUBE] no %s\n", #name); \
         ok = 0; \
     }
     GL_FUNCS(GL_LOAD)
@@ -198,19 +201,91 @@ static int gl_load(void)
 }
 #endif
 
-/* RECOMP_GPUBE_GLCHECK=1: glGetError after every clear and draw, logged with
- * where it was seen (the first 32). */
+/* RECOMP_GPUBE_CHECK=1: glGetError after every clear, draw, flip and sync,
+ * the first 50 logged with where they were seen; every [GPUBE] line goes out
+ * at once (glog), and each new texture is logged, so the last lines before
+ * the process dies are in the log. */
+static int check_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_GPUBE_CHECK");
+        on = e && e[0] && e[0] != '0';
+    }
+    return on;
+}
+
+static void glog(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    if (check_on()) {
+        fflush(stdout);
+        fflush(stderr);
+    }
+}
+
 static void gl_check(const char *where)
 {
-    static int on = -1, shown;
+    static int shown;
     GLenum e;
-    if (on < 0)
-        on = getenv("RECOMP_GPUBE_GLCHECK") != NULL;
-    if (!on)
+    if (!check_on())
         return;
     while ((e = glGetError()) != GL_NO_ERROR)
-        if (shown++ < 32)
-            fprintf(stderr, "[GPUBE] GL error %04X at %s\n", e, where);
+        if (shown++ < 50)
+            glog("[GPUBE] GL error %04X at %s\n", e, where);
+}
+
+/* RECOMP_GPUBE_SAFE=<comma list>|all: leave out what a GL driver may lack or
+ * get wrong, one feature at a time, to find which one does.
+ *   565       16-bit surfaces drawn in RGBA8, not R5G6B5
+ *   unsync    buffers filled with glBufferSubData, not unsynchronised maps
+ *   pbo       surfaces read back with a synchronous glReadPixels
+ *   bgra      vertex colours swapped to RGBA on the CPU, not GL_BGRA arrays
+ *   vsh       vertex programs on the CPU (NV2A_BACKEND_CAP_PROGRAM off)
+ *   rc        no register combiners: stage 0 times the diffuse colour (and vsh)
+ *   clamp     no GL_DEPTH_CLAMP
+ *   seamless  no GL_TEXTURE_CUBE_MAP_SEAMLESS
+ *   relayout  swizzle relayout on the CPU (RECOMP_GPUBE_GPU_RELAYOUT=0)
+ * YUY2 and the other formats fast_decode does not list are decoded on the
+ * CPU (nv2a_backend_decode_texture) in any case. */
+enum { SAFE_565 = 1, SAFE_UNSYNC = 2, SAFE_PBO = 4, SAFE_BGRA = 8, SAFE_VSH = 16,
+       SAFE_RC = 32, SAFE_CLAMP = 64, SAFE_SEAMLESS = 128, SAFE_RELAYOUT = 256 };
+
+static uint32_t safe(uint32_t what)
+{
+    static const struct { const char *name; uint32_t bit; } k[] = {
+        { "565", SAFE_565 }, { "unsync", SAFE_UNSYNC }, { "pbo", SAFE_PBO },
+        { "bgra", SAFE_BGRA }, { "vsh", SAFE_VSH }, { "rc", SAFE_RC | SAFE_VSH },
+        { "clamp", SAFE_CLAMP }, { "seamless", SAFE_SEAMLESS },
+        { "relayout", SAFE_RELAYOUT }, { "all", ~0u },
+    };
+    static int read;
+    static uint32_t on;
+    if (!read) {
+        const char *e = getenv("RECOMP_GPUBE_SAFE"), *p = e;
+        size_t i, n;
+        read = 1;
+        while (p && *p) {
+            n = strcspn(p, ", ");
+            for (i = 0; i < sizeof k / sizeof k[0]; i++)
+                if (strlen(k[i].name) == n && !strncmp(p, k[i].name, n))
+                    on |= k[i].bit;
+            p += n;
+            while (*p == ',' || *p == ' ')
+                p++;
+        }
+        if (on) {
+            glog("[GPUBE] safe mode:");
+            for (i = 0; i + 1 < sizeof k / sizeof k[0]; i++)
+                if ((on & k[i].bit) == k[i].bit)
+                    glog(" %s", k[i].name);
+            glog("\n");
+        }
+    }
+    return on & what;
 }
 
 /* ---- Shaders ------------------------------------------------------------ */
@@ -520,7 +595,7 @@ static GLuint shader(GLenum type, const char *const *parts, int n, const char *w
         char log[2048];
         glGetShaderInfoLog(s, sizeof log, NULL, log);
         if (shown++ < 8)
-            fprintf(stderr, "[GPUBE] shader %s: %s\n", what, log);
+            glog("[GPUBE] shader %s: %s\n", what, log);
         glDeleteShader(s);
         return 0;
     }
@@ -547,7 +622,7 @@ static GLuint link(GLuint vs, GLuint fs, const char *what)
         char log[2048];
         glGetProgramInfoLog(p, sizeof log, NULL, log);
         if (shown++ < 8)
-            fprintf(stderr, "[GPUBE] link %s: %s\n", what, log);
+            glog("[GPUBE] link %s: %s\n", what, log);
         glDeleteProgram(p);
         return 0;
     }
@@ -603,7 +678,7 @@ static int device_up(void)
         return 0;
     }
     glGetIntegerv(GL_MAJOR_VERSION, &major);
-    fprintf(stderr, "[GPUBE] GL %s, %s\n", (const char *)glGetString(GL_VERSION),
+    glog("[GPUBE] GL %s, %s\n", (const char *)glGetString(GL_VERSION),
             (const char *)glGetString(GL_RENDERER));
     if (major < 4) {
         be_fail("GL below 4.1");
@@ -647,8 +722,10 @@ static int device_up(void)
      * depth clip; and none of GL's extras: dithering, seams in cube maps. */
     glDisable(GL_CULL_FACE);
     glDisable(GL_DITHER);
-    glEnable(GL_DEPTH_CLAMP);
-    glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+    if (!safe(SAFE_CLAMP))
+        glEnable(GL_DEPTH_CLAMP);
+    if (!safe(SAFE_SEAMLESS))
+        glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
 
     /* A 16-bit surface is drawn in R5G6B5 where GL can draw into it (4.1 core
      * lists it, an implementation may still refuse), else in RGBA8 and
@@ -660,7 +737,8 @@ static int device_up(void)
         glBindTexture(GL_TEXTURE_2D, t);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB565, 4, 4, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
         glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
-        s_565 = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        s_565 = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE
+             && !safe(SAFE_565);
         glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
         glBindTexture(GL_TEXTURE_2D, 0);
         glDeleteTextures(1, &t);
@@ -670,9 +748,10 @@ static int device_up(void)
         be_fail("shaders did not build");
         return 0;
     }
+    gl_check("device_up");
     s_failed = 0;
     s_ready = 1;
-    fprintf(stderr, "[GPUBE] GL back end up (16-bit surfaces in %s)\n",
+    glog("[GPUBE] GL back end up (16-bit surfaces in %s)\n",
             s_565 ? "R5G6B5" : "RGBA8");
     return 1;
 }
@@ -800,6 +879,14 @@ static int ring_put(Ring *r, const void *src, uint32_t bytes, uint32_t align, ui
         pos = 0;
         acc = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
         r->gen++;
+        if (safe(SAFE_UNSYNC))      /* orphan the old storage, as the map would */
+            glBufferData(r->target, r->size, NULL, GL_STREAM_DRAW);
+    }
+    if (safe(SAFE_UNSYNC)) {
+        glBufferSubData(r->target, pos, bytes, src);
+        *off = pos;
+        r->pos = pos + bytes;
+        return 1;
     }
     p = glMapBufferRange(r->target, pos, bytes, acc);
     if (!p)
@@ -835,6 +922,7 @@ typedef struct {
     int swz;                    /* guest memory holds it swizzled (rt_swz_copy) */
     uint32_t last_use;
     GLuint relay;               /* rt_relayout_gpu's target, same size and format */
+    uint8_t *rb;                /* RECOMP_GPUBE_SAFE=pbo: read back here at once */
 } Rt;
 
 typedef struct {
@@ -993,7 +1081,7 @@ static int relayout_gpu_ready(void)
         return s_relay_ok;
     s_relay_ok = 0;
     e = getenv("RECOMP_GPUBE_GPU_RELAYOUT");
-    if (e && e[0] == '0')
+    if ((e && e[0] == '0') || safe(SAFE_RELAYOUT))
         return 0;
     {
         const char *pv[2] = { s_glsl_head, s_relayout_vs };
@@ -1009,7 +1097,7 @@ static int relayout_gpu_ready(void)
         s_relay_swz = glGetUniformLocation(s_relay_prog, "rswz");
         s_relay_ok = 1;
     }
-    fprintf(stderr, "[GPUBE] surface relayout on the %s\n", s_relay_ok ? "GPU" : "CPU");
+    glog("[GPUBE] surface relayout on the %s\n", s_relay_ok ? "GPU" : "CPU");
     return s_relay_ok;
 }
 
@@ -1114,7 +1202,7 @@ static void rt_relayout(Rt *r, int swz)
                     checked++;
                     if (diff)
                         bad++;
-                    fprintf(stderr, "[GPUBE-RELAYOUT] %08X %ux%u %ubpp -> %s: %zu pixels "
+                    glog("[GPUBE-RELAYOUT] %08X %ux%u %ubpp -> %s: %zu pixels "
                                     "differ (%d of %d checks bad)\n", r->va, r->w, r->h,
                             r->bpp * 8, swz ? "swizzled" : "linear", diff, bad, checked);
                     free(before); free(want); free(got);
@@ -1167,6 +1255,14 @@ static void rt_queue(Rt *r)
         r->dirty = 0;
         return;
     }
+    if (safe(SAFE_PBO)) {
+        if (!r->rb && !(r->rb = (uint8_t *)malloc(bytes)))
+            return;
+        rt_read(r, r->rb);
+        r->dirty = 0;
+        r->pending = 1;
+        return;
+    }
     if (!r->pbo) {
         glGenBuffers(1, &r->pbo);
         glBindBuffer(GL_PIXEL_PACK_BUFFER, r->pbo);
@@ -1189,19 +1285,26 @@ static void rt_complete(Rt *r)
     if (!r->pending)
         return;
     r->pending = 0;
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, r->pbo);
-    p = (const uint8_t *)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, row * r->h, GL_MAP_READ_BIT);
-    if (!p) {
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-        return;
+    if (r->rb && !r->pbo) {
+        p = r->rb;
+    } else {
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, r->pbo);
+        p = (const uint8_t *)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, row * r->h,
+                                              GL_MAP_READ_BIT);
+        if (!p) {
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            return;
+        }
     }
     if (r->swz)
         rt_swz_copy(r, (uint8_t *)p, row, 1);
     else
         for (y = 0; y < r->h; y++)
             memcpy(GUEST(r->va + y * r->pitch), p + (size_t)y * row, row);
-    glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    if (p != r->rb) {
+        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    }
     tex_invalidate_range(r->va, rt_bytes(r));
 }
 
@@ -1239,6 +1342,7 @@ static void rt_free(Rt *r)
     if (r->tex) { tex_forget(r->tex); glDeleteTextures(1, &r->tex); }
     if (r->relay) { tex_forget(r->relay); glDeleteTextures(1, &r->relay); }
     if (r->pbo) glDeleteBuffers(1, &r->pbo);
+    free(r->rb);
     s_att_tex = ~0u;
     memset(r, 0, sizeof *r);
 }
@@ -1293,7 +1397,7 @@ static Rt *rt_get(const Nv2aSurface *s)
     r->swz = swz;
     r->fresh = 1;
     r->frame = s_frame - 1;     /* not current this frame */
-    fprintf(stderr, "[GPUBE] surface %08X..%08X %ux%u %ubpp%s\n", r->va,
+    glog("[GPUBE] surface %08X..%08X %ux%u %ubpp%s\n", r->va,
             r->va + rt_bytes(r), r->w, r->h, r->bpp * 8, swz ? " swizzled" : "");
     return r;
 }
@@ -1453,12 +1557,12 @@ static void texstat_report(void)
         mipped += s_texstat[i].levels > 1;
     }
     qsort(s_texstat, (size_t)s_texstat_n, sizeof s_texstat[0], texstat_by_ms);
-    fprintf(stderr, "[GPUBE-TEX] %u flips: %u lookups, %u hashed (%.1f ms), %u decoded "
+    glog("[GPUBE-TEX] %u flips: %u lookups, %u hashed (%.1f ms), %u decoded "
                     "(%.1f ms, %.2f ms/flip), %d distinct, %u with mip levels\n",
             s_texstat_flips, s_texstat_lookups, s_texstat_hashes, s_texstat_hash_ms,
             n, total, total / s_texstat_flips, s_texstat_n, mipped);
     for (i = 0; i < s_texstat_n && i < 12; i++)
-        fprintf(stderr, "[GPUBE-TEX]   %08X %4ux%-4u fmt %02X  mips %2u  new %3u  changed %3u"
+        glog("[GPUBE-TEX]   %08X %4ux%-4u fmt %02X  mips %2u  new %3u  changed %3u"
                         "  %7.1f ms\n",
                 s_texstat[i].off, s_texstat[i].w, s_texstat[i].h, s_texstat[i].color,
                 s_texstat[i].levels, s_texstat[i].fresh, s_texstat[i].changed, s_texstat[i].ms);
@@ -1749,7 +1853,7 @@ static int decode_into(const Nv2aTexture *t)
             for (i = 0; i < n && s_check[i] == s_decode[i]; i++)
                 ;
             if (s_check_bad++ < 32)
-                fprintf(stderr, "[GPUBE-TEXCHECK] MISMATCH %08X %ux%u fmt %02X pitch %u: "
+                glog("[GPUBE-TEXCHECK] MISMATCH %08X %ux%u fmt %02X pitch %u: "
                                 "texel (%u,%u) fast %08X sampler %08X\n",
                         t->offset, t->width, t->height, t->color, t->pitch,
                         (unsigned)(i % t->width), (unsigned)(i / t->width),
@@ -1903,6 +2007,12 @@ static GLuint tex_get(const Nv2aTexture *t)
                 glTexImage2D(cube ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + f : GL_TEXTURE_2D,
                              (GLint)l, GL_RGBA8, (GLsizei)mip_dim(t->width, l),
                              (GLsizei)mip_dim(t->height, l), 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+        if (check_on()) {
+            static int shown;
+            if (shown++ < 200)
+                glog("[GPUBE] texture %08X %ux%u fmt %02X pitch %u levels %u%s\n", t->offset,
+                     t->width, t->height, t->color, t->pitch, levels, cube ? " cube" : "");
+        }
         e->off = t->offset; e->w = t->width; e->h = t->height;
         e->pitch = tex_pitch(t); e->color = t->color;
         e->palette = t->palette; e->cube = cube; e->levels = levels;
@@ -2079,7 +2189,7 @@ static void raster_state(const Nv2aRenderState *rs)
         return;
     }
     if (shown++ < 4)
-        fprintf(stderr, "[GPUBE] polygon offset: factor %g units %g (depth bias %g)\n",
+        glog("[GPUBE] polygon offset: factor %g units %g (depth bias %g)\n",
                 slope, rs->poly_offset_units, bias);
     glEnable(GL_POLYGON_OFFSET_FILL);
     glPolygonOffset(slope, bias);
@@ -2119,7 +2229,7 @@ static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
                      uint32_t flags, uint32_t argb, uint32_t zstencil)
 {
     if (s_log_draws)
-        fprintf(stderr, "[GPUBE-DRAW] #%u -> %08X pitch %u clip %ux%u %s  clear %X argb %08X "
+        glog("[GPUBE-DRAW] #%u -> %08X pitch %u clip %ux%u %s  clear %X argb %08X "
                         "zstencil %08X zeta %08X\n",
                 s_log_seq++, s->color_va, s->pitch, s->width, s->height,
                 SURF_SWZ(s) ? "swizzled" : "linear", flags, argb, zstencil, rs->zeta_va);
@@ -2238,7 +2348,7 @@ static void wbuf_fill(Consts *k, const Nv2aRenderState *rs, const Nv2aBatch *b)
             if (z < zlo) zlo = z;
             if (z > zhi) zhi = z;
         }
-        fprintf(stderr, "[GPUBE] W-buffer: clip %g..%g (mapped from %g), batch of %u: "
+        glog("[GPUBE] W-buffer: clip %g..%g (mapped from %g), batch of %u: "
                         "w %g..%g  z %g..%g\n", rs->depth_min, rs->depth_max, lo_clip,
                 b->count, wlo, whi, zlo, zhi);
         shown++;
@@ -2269,7 +2379,7 @@ static void log_draw(const char *path, const Nv2aSurface *s, const Nv2aBatch *b)
     const Nv2aRenderState *rs = b->state;
     uint32_t st;
 
-    fprintf(stderr, "[GPUBE-DRAW] #%u -> %08X pitch %u clip %ux%u %s  ", s_log_seq, s->color_va,
+    glog("[GPUBE-DRAW] #%u -> %08X pitch %u clip %ux%u %s  ", s_log_seq, s->color_va,
             s->pitch, s->width, s->height,
             SURF_SWZ(s) ? "swizzled" : "linear");
     fprintf(stderr, "%s %u verts  alpha %u/%X/%u  blend %u %X %X eq %X  "
@@ -2734,11 +2844,11 @@ static Prog *prog_get(const Nv2aProgramBatch *pb)
         p->stride = (GLsizei)(16 * n);
         ms = texstat_now_ms() - t0;
         if (shown++ < 64)
-            fprintf(stderr, "[GPUBE] vertex program %016llX: %u instructions, inputs %04X, %s\n",
+            glog("[GPUBE] vertex program %016llX: %u instructions, inputs %04X, %s\n",
                     (unsigned long long)key, pb->length, pb->input_mask,
                     p->failed ? "FAILED" : "compiled");
         if (ms > 50 && shown < 64)
-            fprintf(stderr, "[GPUBE]   compile took %.0f ms\n", ms);
+            glog("[GPUBE]   compile took %.0f ms\n", ms);
     }
     if (p->failed)
         return NULL;
@@ -2847,16 +2957,39 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         return;
     if (s_log_draws)
         log_draw(b->full ? "combiner" : b->texture ? "textured" : "untextured", s, b);
-    if (b->full) {
+    if (b->full && !safe(SAFE_RC)) {
         s_path[2]++;
         draw_full(b);
         return;
     }
-    if (!ring_put(&s_vb, b->vertices, bytes, 16, &off))
+    if (safe(SAFE_BGRA)) {
+        /* 0xAARRGGBB is B, G, R, A in memory: swap to R, G, B, A. */
+        static Nv2aVertex *cv;
+        static uint32_t cap;
+        uint32_t i;
+        if (cap < b->count) {
+            Nv2aVertex *n = (Nv2aVertex *)realloc(cv, b->count * sizeof *cv);
+            if (!n)
+                return;
+            cv = n;
+            cap = b->count;
+        }
+        for (i = 0; i < b->count; i++) {
+            uint32_t d = b->vertices[i].diffuse;
+            cv[i] = b->vertices[i];
+            cv[i].diffuse = (d & 0xFF00FF00u) | ((d >> 16) & 0xFFu) | ((d & 0xFFu) << 16);
+        }
+        if (!ring_put(&s_vb, cv, bytes, 16, &off))
+            return;
+    } else if (!ring_put(&s_vb, b->vertices, bytes, 16, &off)) {
         return;
+    }
     attr(0, 3, GL_FLOAT, GL_FALSE, stride, off + offsetof(Nv2aVertex, x));
     attr(1, 1, GL_FLOAT, GL_FALSE, stride, off + offsetof(Nv2aVertex, rhw));
-    attr(2, GL_BGRA, GL_UNSIGNED_BYTE, GL_TRUE, stride, off + offsetof(Nv2aVertex, diffuse));
+    if (safe(SAFE_BGRA))
+        attr(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, off + offsetof(Nv2aVertex, diffuse));
+    else
+        attr(2, GL_BGRA, GL_UNSIGNED_BYTE, GL_TRUE, stride, off + offsetof(Nv2aVertex, diffuse));
     attr(3, 2, GL_FLOAT, GL_FALSE, stride, off + offsetof(Nv2aVertex, u));
     attr_mask(0xF);
 
@@ -3021,7 +3154,7 @@ static void shadow_compare(Rt *r)
             cmp_write_bmp(p, r->w, r->h, gpu, gpu_pitch, r->bpp, NULL, 0);
             snprintf(p, sizeof p, "logs/compare/f%05u_%08X_diff.bmp", s_frame, r->va);
             cmp_write_bmp(p, r->w, r->h, cpu, cpu_pitch, r->bpp, gpu, gpu_pitch);
-            fprintf(stderr, "[GPUBE-SHADOW] frame %u surface %08X %ux%u: %u px differ, "
+            glog("[GPUBE-SHADOW] frame %u surface %08X %ux%u: %u px differ, "
                             "%u by more than 8, max %u -> logs/compare/f%05u_%08X_*.bmp\n",
                     s_frame, r->va, r->w, r->h, diff, big, maxd, s_frame, r->va);
             /* The next frame's draws, after the first difference and after
@@ -3039,7 +3172,7 @@ static void shadow_report(void)
 {
     if (s_frame % 50)
         return;
-    fprintf(stderr, "[GPUBE-SHADOW] %u surfaces compared, %u differ (worst: frame %u "
+    glog("[GPUBE-SHADOW] %u surfaces compared, %u differ (worst: frame %u "
                     "surface %08X, %u px); draws: %u textured, %u untextured, %u combiner, "
                     "%u missing texture, %u missing stage texture\n",
             s_cmp_frames, s_cmp_bad, s_cmp_worst_frame, s_cmp_worst_va, s_cmp_worst_px,
@@ -3060,7 +3193,7 @@ static void be_flip(void)
          * one; 1 = that frame has been logged, stop. */
         if (s_log_draws == 1) {
             s_log_draws = 0;
-            fprintf(stderr, "[GPUBE-DRAW] --- end of frame %u\n", s_frame);
+            glog("[GPUBE-DRAW] --- end of frame %u\n", s_frame);
         }
         for (i = 0; i < MAX_RT; i++)
             if (s_rt[i].tex && s_rt[i].drawn) {
@@ -3070,7 +3203,7 @@ static void be_flip(void)
         if (s_log_draws == 2) {
             s_log_draws = 1;
             s_log_seq = 0;
-            fprintf(stderr, "[GPUBE-DRAW] --- draws of frame %u\n", s_frame + 1);
+            glog("[GPUBE-DRAW] --- draws of frame %u\n", s_frame + 1);
         }
         shadow_report();
     }
@@ -3082,10 +3215,11 @@ static void be_flip(void)
      * may write it (image blits, a title clearing it by hand). */
     s_cur_rt = NULL;
     s_frame++;
+    gl_check("flip");
     if (texstat_on())
         texstat_report();
     if (s_check_tex && (s_frame % 100) == 0) {
-        fprintf(stderr, "[GPUBE-TEXCHECK] %u textures checked, %u mismatches\n",
+        glog("[GPUBE-TEXCHECK] %u textures checked, %u mismatches\n",
                 s_check_tex, s_check_bad);
         fflush(stderr);
     }
@@ -3096,24 +3230,28 @@ static void be_flip(void)
  * current target is written back when it is left or at the flip, as before. */
 static void be_sync(void)
 {
-    if (s_ready)
+    if (s_ready) {
         rt_complete_all();
+        gl_check("sync");
+    }
 }
 
 /* Vertex programs run here unless RECOMP_GPU_VSH=0 (the executor asks). */
-static const Nv2aBackend s_backend = { be_clear, be_draw, be_flip, be_sync,
-                                       NV2A_BACKEND_CAP_PROGRAM };
+static Nv2aBackend s_backend = { be_clear, be_draw, be_flip, be_sync,
+                                 NV2A_BACKEND_CAP_PROGRAM };
 
 /* No GL: hand the work back to the CPU rasteriser, from the next batch on.
  * Called on the NV2A thread, between the executor's calls into this file. */
 static void be_fail(const char *why)
 {
-    fprintf(stderr, "[GPUBE] %s: the CPU rasteriser draws instead\n", why);
+    glog("[GPUBE] %s: the CPU rasteriser draws instead\n", why);
     nv2a_backend_register(NULL);
 }
 
 void nightfire_gpu_backend_register(void)
 {
+    if (safe(SAFE_VSH))
+        s_backend.caps &= ~NV2A_BACKEND_CAP_PROGRAM;
     nv2a_backend_register(&s_backend);
-    fprintf(stderr, "[GPUBE] GL back end registered\n");
+    glog("[GPUBE] GL back end registered\n");
 }
