@@ -178,11 +178,15 @@ static void log_flush(int locked_ok)
 
 static void thread_report(void);
 
+static Thread s_log_thread;
+static int s_log_thread_up;
+static volatile int s_log_stop;
+
 static void log_flusher(void *arg)
 {
     unsigned n = 0;
     (void)arg;
-    for (;;) {
+    while (!s_log_stop) {
         svcSleepThread(500000000ull);
         if (++n % 20 == 0)
             thread_report();
@@ -193,7 +197,6 @@ static void log_flusher(void *arg)
 /* append: started by the other image, whose log this continues. */
 static int log_open(int append)
 {
-    static Thread t;
     char path[300];
 
     snprintf(path, sizeof path, "%s/nightfire_log.txt", s_dir);
@@ -212,8 +215,9 @@ static int log_open(int append)
     /* A libnx thread, not a pthread: it is not stopped with the others on
      * the way out (nx_exit), and it is what keeps the tail of a hang that is
      * closed from HOME, which flushes nothing. */
-    if (R_SUCCEEDED(threadCreate(&t, log_flusher, NULL, NULL, 0x4000, 0x2C, -2)))
-        threadStart(&t);
+    if (R_SUCCEEDED(threadCreate(&s_log_thread, log_flusher, NULL, NULL, 0x4000, 0x2C, -2))
+            && R_SUCCEEDED(threadStart(&s_log_thread)))
+        s_log_thread_up = 1;
     return 1;
 }
 
@@ -672,6 +676,14 @@ static void nx_exit(void)
     fprintf(stderr, "[switch] %d threads paused, %s\n", paused,
             s_next_load ? "starting the other image" : "back to hbloader");
     xbox_nx_release_memory();
+    /* The flusher ends before the image is unmapped: it would wake in code
+     * that is gone (the driving image's start died there). */
+    if (s_log_thread_up) {
+        s_log_stop = 1;
+        threadWaitForExit(&s_log_thread);
+        threadClose(&s_log_thread);
+        s_log_thread_up = 0;
+    }
     log_flush(0);
     /* Not exit's stdio cleanup: a paused thread may hold a stream's lock. */
     _exit(0);
