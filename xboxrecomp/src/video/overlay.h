@@ -1,9 +1,11 @@
-/* In-picture overlay of the SDL window (fb_present_sdl.c): a frame-rate
- * counter and a small menu a title can add rows to. */
+/* In-picture overlay of the presenter (the SDL window, fb_present_sdl.c, or
+ * a GL back end): a frame-rate counter and a small menu a title can add rows
+ * to. */
 #ifndef XBOX_OVERLAY_H
 #define XBOX_OVERLAY_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 /* Menu buttons, edges since the last call (bits). */
 #define OVL_TOGGLE 0x01u    /* open or close the menu */
@@ -20,9 +22,11 @@ void xbox_OverlayAddRow(const char *label, void (*get)(char *val, size_t n),
 int  xbox_OverlayMenuOpen(void);
 void xbox_OverlayInput(unsigned edges);
 
-#ifdef SDL_h_
-/* Draws over the 640x480 logical picture; fps is frames shown per second. */
-void xbox_OverlayDraw(SDL_Renderer *ren, double fps);
-#endif
+/* The overlay as filled rectangles over the 640x480 logical picture, in
+ * drawing order, each with its colour and alpha (blend over what is below);
+ * fps is frames shown per second. */
+void xbox_OverlayRects(void (*rect)(void *u, int x, int y, int w, int h,
+                                    uint8_t r, uint8_t g, uint8_t b, uint8_t a),
+                       void *u, double fps);
 
 #endif

@@ -86,6 +86,11 @@ typedef struct {
 typedef int (*XboxFramebufferGpu)(uint32_t fb_va, uint32_t pitch,
                                   XboxFramebufferGpuFrame *out);
 void xbox_FramebufferWindowSetGpu(XboxFramebufferGpu fn);
+
+/* A render back end that shows its frames itself (POSIX, fb_present_sdl.c):
+ * called with the surface the title flipped to, on the executor's thread,
+ * at every flip, whether or not the SDL window is open. NULL removes it. */
+void xbox_FramebufferWindowSetPresenter(void (*fn)(uint32_t fb_va, uint32_t pitch));
 /* The shape (width / height) the frame about to be presented is shown at, for
  * a back end that knows it frame by frame -- a title drawing its game for a
  * widescreen TV and its menus for 4:3, say. Called on the thread that flips,

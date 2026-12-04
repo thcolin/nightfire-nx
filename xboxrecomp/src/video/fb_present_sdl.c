@@ -159,9 +159,18 @@ static void present_copy(uint32_t fb_va, uint32_t pitch)
     publish(bpp);
 }
 
+static void (*s_presenter)(uint32_t fb_va, uint32_t pitch);
+
+void xbox_FramebufferWindowSetPresenter(void (*fn)(uint32_t fb_va, uint32_t pitch))
+{
+    s_presenter = fn;
+}
+
 /* Called by the pushbuffer executor when the title flips. */
 void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
 {
+    if (s_presenter && fb_va && pitch)
+        s_presenter(fb_va, pitch);
     /* Dekker-style handshake with the close path: each side stores its own
      * flag and then loads the other's, all seq_cst, so either the window sees
      * this present in flight or this present sees the window closing. */
@@ -286,6 +295,16 @@ static int start_guest(void)
 }
 
 /* ── The window, on the process main thread ───────────────────────────── */
+
+/* The overlay's rectangles (overlay.c), with the renderer's blend set. */
+static void overlay_rect(void *u, int x, int y, int w, int h,
+                         uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+    SDL_Renderer *ren = (SDL_Renderer *)u;
+    SDL_Rect d = { x, y, w, h };
+    SDL_SetRenderDrawColor(ren, r, g, b, a);
+    SDL_RenderFillRect(ren, &d);
+}
 
 static int env_on(const char *name)
 {
@@ -469,7 +488,9 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             SDL_RenderClear(ren);
             if (tex)
                 SDL_RenderCopy(ren, tex, NULL, NULL);
-            xbox_OverlayDraw(ren, fps_shown);
+            SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+            xbox_OverlayRects(overlay_rect, ren, fps_shown);
+            SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
             SDL_RenderPresent(ren);
         }
 

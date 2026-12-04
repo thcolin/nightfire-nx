@@ -1,18 +1,19 @@
-/* In-picture overlay of the SDL window: the frame-rate counter at the top and,
- * on demand, a small menu of rows the title registers (overlay.h).
+/* In-picture overlay: the frame-rate counter at the top and, on demand, a
+ * small menu of rows the title registers (overlay.h).
  *
- * Drawn with SDL_RenderFillRect from a 3x5 pixel font, in the window's 640x480
- * logical space, after the game's picture: nothing of the game's memory or
- * of its render path is touched. Everything here runs on the window's thread
- * except xbox_OverlayAddRow (boot) and xbox_OverlayMenuOpen (input threads),
- * which only read an int.
+ * Handed to the presenter as filled rectangles from a 3x5 pixel font, in the
+ * 640x480 logical space, to draw after the game's picture: the SDL window
+ * (fb_present_sdl.c) with SDL_RenderFillRect, a GL back end with one batch.
+ * Nothing of the game's memory or of its render path is touched. Everything
+ * here runs on the presenter's thread except xbox_OverlayAddRow (boot) and
+ * xbox_OverlayMenuOpen (input threads), which only read an int.
  *
  * RECOMP_FPS_OVERLAY=0 starts with the counter hidden; the menu's first row
  * switches it.
  */
 #if !defined(_WIN32)
 
-#include <SDL.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,22 +68,20 @@ static const unsigned short *glyph(char c)
 /* Text at (x, y), px logical pixels per font pixel, with a dark backing. */
 static int text_w(const char *s, int px) { return (int)strlen(s) * 4 * px - px; }
 
-static void draw_text(SDL_Renderer *ren, int x, int y, int px, const char *s,
-                      Uint8 r, Uint8 g, Uint8 b)
+typedef void (*RectFn)(void *u, int x, int y, int w, int h,
+                       uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+
+static void draw_text(RectFn rect, void *u, int x, int y, int px, const char *s,
+                      uint8_t r, uint8_t g, uint8_t b)
 {
-    SDL_Rect bg = { x - px, y - px, text_w(s, px) + 2 * px, 7 * px };
-    SDL_SetRenderDrawColor(ren, 0, 0, 0, 170);
-    SDL_RenderFillRect(ren, &bg);
-    SDL_SetRenderDrawColor(ren, r, g, b, 255);
+    rect(u, x - px, y - px, text_w(s, px) + 2 * px, 7 * px, 0, 0, 0, 170);
     for (; *s; s++, x += 4 * px) {
         const unsigned short *gl = glyph(*s);
         int row, col;
         for (row = 0; row < 5; row++)
             for (col = 0; col < 3; col++)
-                if (gl[row] & (4 >> col)) {
-                    SDL_Rect d = { x + col * px, y + row * px, px, px };
-                    SDL_RenderFillRect(ren, &d);
-                }
+                if (gl[row] & (4 >> col))
+                    rect(u, x + col * px, y + row * px, px, px, r, g, b, 255);
     }
 }
 
@@ -146,22 +145,21 @@ void xbox_OverlayInput(unsigned edges)
         s_rows[s_sel].set(-1);
 }
 
-void xbox_OverlayDraw(SDL_Renderer *ren, double fps)
+void xbox_OverlayRects(RectFn rect, void *u, double fps)
 {
     if (s_fps_on < 0) {
         const char *e = getenv("RECOMP_FPS_OVERLAY");
         s_fps_on = !(e && *e == '0');
     }
-    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
     if (s_fps_on) {
         char t[24];
         snprintf(t, sizeof t, "FPS %.0f", fps);
-        draw_text(ren, 320 - text_w(t, 2) / 2, 8, 2, t, 255, 255, 255);
+        draw_text(rect, u, 320 - text_w(t, 2) / 2, 8, 2, t, 255, 255, 255);
     }
     if (s_open) {
         int i, y = 120;
         ensure_rows();
-        draw_text(ren, 200, y, 2, "MENU  MINUS: CLOSE", 255, 200, 80);
+        draw_text(rect, u, 200, y, 2, "MENU  MINUS: CLOSE", 255, 200, 80);
         y += 24;
         for (i = 0; i < s_nrows; i++, y += 18) {
             char val[32] = "", line[64];
@@ -169,12 +167,11 @@ void xbox_OverlayDraw(SDL_Renderer *ren, double fps)
                 s_rows[i].get(val, sizeof val);
             snprintf(line, sizeof line, "%s%s %s", i == s_sel ? ">" : " ",
                      s_rows[i].label, val);
-            draw_text(ren, 200, y, 2, line,
+            draw_text(rect, u, 200, y, 2, line,
                       i == s_sel ? 255 : 200, i == s_sel ? 255 : 200,
                       i == s_sel ? 120 : 200);
         }
     }
-    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
 }
 
 #endif
