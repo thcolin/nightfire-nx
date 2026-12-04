@@ -161,7 +161,7 @@ void xbox_OverlayDraw(SDL_Renderer *ren, double fps)
     if (s_open) {
         int i, y = 120;
         ensure_rows();
-        draw_text(ren, 200, y, 2, "MENU - TO CLOSE", 255, 200, 80);
+        draw_text(ren, 200, y, 2, "MENU  MINUS: CLOSE", 255, 200, 80);
         y += 24;
         for (i = 0; i < s_nrows; i++, y += 18) {
             char val[32] = "", line[64];

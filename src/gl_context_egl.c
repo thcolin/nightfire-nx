@@ -5,7 +5,8 @@
  * (gl_context_cgl.c): the back end draws into framebuffer objects only and
  * the SDL window shows guest memory, so the context needs no drawable. It is
  * made current without a surface (EGL_KHR_surfaceless_context), or on a
- * 16x16 pbuffer where the driver refuses that. SDL keeps the default
+ * 16x16 pbuffer where the driver refuses that. switch-mesa has no pbuffer
+ * config: a window config, used surfaceless, then. SDL keeps the default
  * NWindow for its own renderer, so this context must not take it.
  *
  * Created the first time it is asked for and made current on the calling
@@ -53,8 +54,18 @@ int nf_gl_init(void)
             return egl_fail("eglInitialize");
         if (!eglBindAPI(EGL_OPENGL_API))
             return egl_fail("eglBindAPI(EGL_OPENGL_API)");
-        if (!eglChooseConfig(s_dpy, cfg_attr, &cfg, 1, &n) || n < 1)
-            return egl_fail("eglChooseConfig");
+        /* switch-mesa lists window configs only: without a pbuffer one,
+         * any desktop-GL config, then current without a surface. */
+        if (!eglChooseConfig(s_dpy, cfg_attr, &cfg, 1, &n) || n < 1) {
+            static const EGLint any_attr[] = {
+                EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+                EGL_SURFACE_TYPE,    EGL_WINDOW_BIT,
+                EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+                EGL_NONE
+            };
+            if (!eglChooseConfig(s_dpy, any_attr, &cfg, 1, &n) || n < 1)
+                return egl_fail("eglChooseConfig");
+        }
         s_ctx = eglCreateContext(s_dpy, cfg, EGL_NO_CONTEXT, ctx_attr);
         if (s_ctx == EGL_NO_CONTEXT)
             return egl_fail("eglCreateContext (GL 4.1 core)");
