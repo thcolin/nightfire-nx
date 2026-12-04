@@ -203,7 +203,14 @@ typedef struct {
     void (*sync)(void);
     /* NV2A_BACKEND_CAP_* the back end handles; 0 for none. */
     uint32_t caps;
+    /* Optional. Called before a draw reads [va, va + bytes) of guest memory
+     * as vertex data: a back end that keeps surfaces off guest memory writes
+     * back whatever it drew there. A title can draw into a surface and then
+     * read its pixels as vertex attributes (Nightfire's driving image reads
+     * a 128x128 render target as per-vertex colours). */
+    void (*memory)(uint32_t va, uint32_t bytes);
 } Nv2aBackend;
+#define NV2A_BACKEND_HAS_MEMORY 1   /* Nv2aBackend.memory */
 
 /* Vertex-program batches arrive untransformed (Nv2aProgramBatch). */
 #define NV2A_BACKEND_CAP_PROGRAM 0x1u

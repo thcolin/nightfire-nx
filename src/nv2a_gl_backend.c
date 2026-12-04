@@ -260,7 +260,7 @@ static void gl_check(const char *where)
 /* RECOMP_GPUBE_TIMING=1: once a second, where the frames of that second
  * went (tm_report). Counted always, cheap; logged only when asked. */
 typedef struct {
-    uint32_t frames, draws, clears, switches, syncs, forced, snapshots, dropped;
+    uint32_t frames, draws, clears, switches, syncs, forced, snapshots, dropped, vtx;
     uint32_t reads, uploads, decodes;
     uint64_t read_bytes;
     double   read_ms, upload_ms, decode_ms, present_ms, swap_ms, in_ms, gpu_ms;
@@ -288,10 +288,16 @@ static GLuint s_tm_q[TM_Q];
 static uint32_t s_tm_qn, s_tm_qdone;
 static int s_tm_qopen;
 
+static int td_on(void);
+
 static void tm_gpu_frame(void)
 {
     if (!timing_on())
         return;
+    if (td_on()) {                      /* the passes' queries instead */
+        s_tm.gpu_frames++;
+        return;
+    }
     if (!s_tm_q[0])
         glGenQueries(TM_Q, s_tm_q);
     if (s_tm_qopen) {
@@ -317,6 +323,8 @@ static void tm_gpu_frame(void)
     s_tm_qopen = 1;
 }
 
+static void td_collect(int report, uint32_t frames);
+
 static void tm_report(void)
 {
     double now = texstat_now_ms(), wall;
@@ -327,26 +335,128 @@ static void tm_report(void)
         return;
     if (!s_tm_t0)
         s_tm_t0 = now;
-    if (now - s_tm_t0 < 1000.0)
+    if (now - s_tm_t0 < 1000.0) {
+        td_collect(0, 0);
         return;
+    }
     wall = now - s_tm_t0;
     f = t->frames ? t->frames : 1;
+    td_collect(1, t->frames);
     glog("[GPUBE-TIME] %u frames in %.0f ms (%.1f ms/frame): back end %.1f ms/frame, of which "
          "waiting on GL %.1f (readback %.1f, swap %.1f); GPU %.1f ms/frame | per frame: "
          "%.1f draws, %.1f clears, %.1f surface switches, %.1f syncs; readbacks %.1f "
-         "(%.0f KB, %.1f ms; %.1f at once for a texture, %.1f dropped for a CPU write), "
+         "(%.0f KB, %.1f ms; %.1f at once for a texture, %.1f for vertices, %.1f dropped for a "
+         "CPU write), "
          "target copies %.1f, uploads %.1f (%.1f ms), texture decodes %.1f (%.1f ms), "
          "present %.1f ms\n",
          t->frames, wall, wall / f, t->in_ms / f, (t->read_ms + t->swap_ms) / f,
          t->read_ms / f, t->swap_ms / f, t->gpu_frames ? t->gpu_ms / t->gpu_frames : 0.0,
          (double)t->draws / f, (double)t->clears / f, (double)t->switches / f,
          (double)t->syncs / f, (double)t->reads / f, (double)t->read_bytes / 1024.0 / f,
-         t->read_ms / f, (double)t->forced / f, (double)t->dropped / f,
+         t->read_ms / f, (double)t->forced / f, (double)t->vtx / f, (double)t->dropped / f,
          (double)t->snapshots / f,
          (double)t->uploads / f, t->upload_ms / f, (double)t->decodes / f,
          t->decode_ms / f, t->present_ms / f);
     memset(t, 0, sizeof *t);
     s_tm_t0 = now;
+}
+
+/* RECOMP_GPUBE_TIMING=2: also the GPU time of each kind of pass, once a
+ * second (td_collect): every draw, clear, copy, readback and upload in a
+ * GL_TIME_ELAPSED query of its own (macOS moves GL_TIMESTAMP only between
+ * command buffers), read back a few frames later, summed by what it drew
+ * into and how; the frame's own query is off then, its GPU time the sum.
+ * The queries cost time of their own: compare kinds, not totals. Draws of a quad (6 indices, 4 vertices, or 6 vertices)
+ * are counted apart from meshes: the full-screen passes are among them. */
+#define TD_Q 8192               /* query pairs in flight; power of two */
+static GLuint   s_td_q[TD_Q][2];
+static uint8_t  s_td_cat[TD_Q];
+static uint32_t s_td_in, s_td_out;
+static int      s_td_open = -1;
+typedef struct { char name[64]; double ms; uint32_t n; } TdCat;
+static TdCat    s_td[128];
+static int      s_ntd;
+
+static int td_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_GPUBE_TIMING");
+        on = e && e[0] == '2';
+    }
+    return on;
+}
+
+static int td_cat(const char *name)
+{
+    int i;
+    for (i = 0; i < s_ntd; i++)
+        if (!strcmp(s_td[i].name, name))
+            return i;
+    if (s_ntd == 128)
+        return 127;
+    snprintf(s_td[s_ntd].name, sizeof s_td[s_ntd].name, "%s", name);
+    return s_ntd++;
+}
+
+static void td_begin(const char *name)
+{
+    uint32_t k;
+    if (!td_on() || s_td_in - s_td_out >= TD_Q)
+        return;
+    k = s_td_in % TD_Q;
+    if (!s_td_q[0][0])
+        glGenQueries(TD_Q * 2, &s_td_q[0][0]);
+    s_td_cat[k] = (uint8_t)td_cat(name);
+    glBeginQuery(GL_TIME_ELAPSED, s_td_q[k][0]);
+    s_td_open = (int)k;
+}
+
+static void td_end(void)
+{
+    if (s_td_open < 0)
+        return;
+    glEndQuery(GL_TIME_ELAPSED);
+    s_td_open = -1;
+    s_td_in++;
+}
+
+/* The pairs the GPU has finished, into their kinds; logged once a second. */
+static void td_collect(int report, uint32_t frames)
+{
+    int i;
+    while (s_td_out < s_td_in) {
+        uint32_t k = s_td_out % TD_Q;
+        GLint ready = 0;
+        GLuint64 ns = 0;
+        glGetQueryObjectiv(s_td_q[k][0], GL_QUERY_RESULT_AVAILABLE, &ready);
+        if (!ready)
+            break;
+        glGetQueryObjectui64v(s_td_q[k][0], GL_QUERY_RESULT, &ns);
+        s_td[s_td_cat[k]].ms += (double)ns / 1e6;
+        s_tm.gpu_ms += (double)ns / 1e6;
+        s_td[s_td_cat[k]].n++;
+        s_td_out++;
+    }
+    if (!report || !frames)
+        return;
+    for (i = 0; i < s_ntd; i++) {
+        int j, best = i;
+        for (j = i + 1; j < s_ntd; j++)
+            if (s_td[j].ms > s_td[best].ms)
+                best = j;
+        if (best != i) {
+            TdCat t = s_td[i];
+            s_td[i] = s_td[best];
+            s_td[best] = t;
+        }
+    }
+    for (i = 0; i < s_ntd; i++)
+        if (s_td[i].n)
+            glog("[GPUBE-PASS] %-44s %6.1f per frame %7.3f ms per frame\n", s_td[i].name,
+                 (double)s_td[i].n / frames, s_td[i].ms / frames);
+    for (i = 0; i < s_ntd; i++)
+        s_td[i].ms = 0, s_td[i].n = 0;
 }
 
 /* RECOMP_GPUBE_SAFE=<comma list>|all: leave out what a GL driver may lack or
@@ -1538,7 +1648,9 @@ static int rt_relayout_gpu(Rt *r, int swz)
     attr_mask(0);
     tex_bind(0, GL_TEXTURE_2D, r->tex);
     samp_bind(0, 0);
+    td_begin("relayout (swizzled <-> linear)");
     glDrawArrays(GL_TRIANGLES, 0, 3);
+    td_end();
     /* The new layout becomes the surface; the old texture is the next
      * relayout's target. */
     {
@@ -1593,7 +1705,10 @@ static GLuint rt_snapshot(Rt *r, uint32_t mode)
     /* The arrays a draw already set stay: this pass reads none of them. */
     tex_bind(0, GL_TEXTURE_2D, r->tex);
     samp_bind(0, 0);
+    td_begin(mode == 2 ? "copy of the target (drawn into, sampled)"
+                       : "copy of a surface in the other layout");
     glDrawArrays(GL_TRIANGLES, 0, 3);
+    td_end();
     fbo_attach(s_cur_rt ? s_cur_rt->tex : 0, s_cur_ds ? s_cur_ds->rb : 0);
     if (s_cur_rt)
         glViewport(0, 0, (GLsizei)s_cur_rt->tw, (GLsizei)s_cur_rt->th);
@@ -1616,8 +1731,10 @@ static void rt_upload_lin(Rt *r, const void *px, uint32_t row_px)
 {
     tex_bind(UNIT_SCRATCH, GL_TEXTURE_2D, r->tex);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)row_px);
+    td_begin("surface upload from guest memory");
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)r->tw, (GLsizei)r->th,
                     rt_fmt(r->bpp), rt_type(r->bpp), px);
+    td_end();
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 }
 
@@ -1724,6 +1841,32 @@ static int resident_on(void)
             on = 0;
         if (on)
             glog("[GPUBE] surfaces resident on the GPU, guest memory a frame behind\n");
+    }
+    return on;
+}
+
+/* RECOMP_GPUBE_WRITEBACK=0 (the default on the Switch, with resident_on):
+ * the flip writes nothing back to guest memory. Surfaces reach it only where
+ * something reads them there: a texture view the GPU cannot serve
+ * (tex_from_surface), a draw reading them as vertices (be_memory), a surface
+ * pushed out of the cache. Over the title, the attract demo and the first
+ * Paris mission (RECOMP_GPUBE_WATCH=1) nothing else reads them. A CPU write
+ * into a surface is still seen (mem_hash) and read in -- the whole surface
+ * from guest memory, so a partial write would bring back what memory held
+ * before over the rest: none seen in Nightfire (one clear of a front buffer
+ * at start). =1 writes every changed surface back a frame late. */
+static int writeback_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_GPUBE_WRITEBACK");
+#ifdef __SWITCH__
+        on = e && e[0] == '1';
+#else
+        on = !(e && e[0] == '0');
+#endif
+        if (!on && resident_on())
+            glog("[GPUBE] no write-back of surfaces at the flip\n");
     }
     return on;
 }
@@ -1944,7 +2087,9 @@ static void rt_queue(Rt *r)
         glBindBuffer(GL_PIXEL_PACK_BUFFER, r->pbo);
     }
     rt_read_fbo(r->tex);
+    td_begin("readback to a pixel buffer");
     glReadPixels(0, 0, (GLsizei)r->tw, (GLsizei)r->th, rt_fmt(r->bpp), rt_type(r->bpp), NULL);
+    td_end();
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     s_tm.reads++;
     s_tm.read_bytes += bytes;
@@ -3088,7 +3233,9 @@ static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
         float c[4] = { ((argb >> 16) & 0xFF) / 255.0f, ((argb >> 8) & 0xFF) / 255.0f,
                        (argb & 0xFF) / 255.0f, ((argb >> 24) & 0xFF) / 255.0f };
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        td_begin("clear colour");
         glClearBufferfv(GL_COLOR, 0, c);
+        td_end();
         s_cur_rt->dirty = s_cur_rt->drawn = 1;
         s_cur_rt->gen++;
     }
@@ -3104,12 +3251,14 @@ static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
         }
         glDepthMask(GL_TRUE);
         glStencilMask(0xFF);
+        td_begin("clear depth/stencil");
         if ((flags & 0x3) == 0x3)
             glClearBufferfi(GL_DEPTH_STENCIL, 0, depth, st);
         else if (flags & 1)
             glClearBufferfv(GL_DEPTH, 0, &depth);
         else
             glClearBufferiv(GL_STENCIL, 0, &st);
+        td_end();
     }
     gl_check("clear");
 }
@@ -3801,6 +3950,22 @@ static void rc_check(RcProg *e, int wbuf, const Consts *k, const FullConsts *f)
         glViewport(0, 0, (GLsizei)s_cur_rt->tw, (GLsizei)s_cur_rt->th);
 }
 
+/* The pass kind of a draw into the current target (td_begin). */
+static void td_draw(int quad)
+{
+    char n[64];
+    Rt *r = s_cur_rt;
+    if (!td_on() || !r)
+        return;
+    if (r->tw != r->w || r->th != r->h)
+        snprintf(n, sizeof n, "%s into %ux%u (drawn %ux%u)", quad ? "quads" : "meshes",
+                 r->w, r->h, r->tw, r->th);
+    else
+        snprintf(n, sizeof n, "%s into %ux%u %ubpp%s", quad ? "quads" : "meshes", r->w, r->h,
+                 r->bpp * 8, r->swz ? " swizzled" : "");
+    td_begin(n);
+}
+
 /* UP: a vertex program's constants (draw_program). */
 typedef struct {
     float c[NV2A_VSH_CONSTANTS][4];
@@ -3876,9 +4041,11 @@ static void draw_full(const Nv2aBatch *b)
     clip_dist(0);
     raster_clip(rs);
     set_output_state(rs);
+    td_draw(b->count == 6);
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)b->count);
+    td_end();
     s_cur_rt->dirty = s_cur_rt->drawn = 1;
-        s_cur_rt->gen++;
+    s_cur_rt->gen++;
     gl_check("draw_full");
 }
 
@@ -4266,8 +4433,10 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
     clip_dist(1);
     raster_clip(rs);
     set_output_state(rs);
+    td_draw(pb->index_count == 6 && pb->vertex_count == 4);
     glDrawElements(GL_TRIANGLES, (GLsizei)pb->index_count, GL_UNSIGNED_INT,
                    (const void *)(uintptr_t)ioff);
+    td_end();
     s_cur_rt->dirty = s_cur_rt->drawn = 1;
     s_cur_rt->gen++;
     gl_check("draw_program");
@@ -4350,9 +4519,11 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     clip_dist(0);
     raster_clip(rs);
     set_output_state(rs);
+    td_draw(b->count == 6);
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)b->count);
+    td_end();
     s_cur_rt->dirty = s_cur_rt->drawn = 1;
-        s_cur_rt->gen++;
+    s_cur_rt->gen++;
     gl_check("draw");
 }
 
@@ -4542,11 +4713,13 @@ static void be_flip(void)
         shadow_report();
     }
     if (resident_on()) {
-        /* Last flip's readbacks, which the GPU has finished, then this one's. */
+        /* Last flip's readbacks, which the GPU has finished, then this one's;
+         * none without writeback_on. */
         rt_complete_all();
-        for (i = 0; i < MAX_RT; i++)
-            if (s_rt[i].tex)
-                rt_queue(&s_rt[i]);
+        if (writeback_on())
+            for (i = 0; i < MAX_RT; i++)
+                if (s_rt[i].tex)
+                    rt_queue(&s_rt[i]);
     } else {
         for (i = 0; i < MAX_RT; i++)
             if (s_rt[i].tex)
@@ -4765,6 +4938,7 @@ static void be_present(uint32_t fb_va, uint32_t pitch)
         static const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
         glClearBufferfv(GL_COLOR, 0, black);
     }
+    td_begin("present to the window");
     if (tex) {
         attr_mask(0);
         use_prog(s_show_prog);
@@ -4790,6 +4964,7 @@ static void be_present(uint32_t fb_va, uint32_t pitch)
             glDisable(GL_BLEND);
         }
     }
+    td_end();
     gl_check("present");
     {
         double t1 = texstat_now_ms();
@@ -4801,6 +4976,23 @@ static void be_present(uint32_t fb_va, uint32_t pitch)
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_fbo);
     gl_check("swap");
     s_tm.in_ms += texstat_now_ms() - now;
+}
+
+/* The executor is about to read guest memory as vertex data (Nightfire's
+ * driving image reads a 128x128 render target as per-vertex colours): what
+ * this file drew there goes to guest memory first. */
+static void be_memory(uint32_t va, uint32_t bytes)
+{
+    uint32_t i, hi = va + bytes;
+    if (!s_ready)
+        return;
+    for (i = 0; i < MAX_RT; i++) {
+        Rt *r = &s_rt[i];
+        if (!r->tex || r->va >= hi || r->va + rt_bytes(r) <= va || !(r->dirty || r->pending))
+            continue;
+        s_tm.vtx++;
+        rt_download(r);
+    }
 }
 
 /* The executor's calls, timed for RECOMP_GPUBE_TIMING (s_tm.in_ms). */
@@ -4835,7 +5027,7 @@ static void tm_sync(void)
 
 /* Vertex programs run here unless RECOMP_GPU_VSH=0 (the executor asks). */
 static Nv2aBackend s_backend = { tm_clear, tm_draw, tm_flip, tm_sync,
-                                 NV2A_BACKEND_CAP_PROGRAM };
+                                 NV2A_BACKEND_CAP_PROGRAM, be_memory };
 
 /* No GL: hand the work back to the CPU rasteriser, from the next batch on.
  * Called on the NV2A thread, between the executor's calls into this file. */

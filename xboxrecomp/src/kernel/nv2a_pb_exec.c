@@ -4223,6 +4223,19 @@ static void draw_primitive(void)
     if (!s_gpu.prim || !s_gpu.idx_count)
         return;
     s_gpu.draws++;
+    /* A back end keeping surfaces off guest memory: the vertex arrays this
+     * draw reads, so whatever it drew there is written back first. */
+    if (s_backend && s_backend->memory && !s_gpu.inline_active) {
+        uint32_t a, top = 0;
+        for (i = 0; i < s_gpu.idx_count; i++)
+            if (s_gpu.idx[i] > top)
+                top = s_gpu.idx[i];
+        for (a = 0; a < NV_VERTEX_ATTRS; a++) {
+            const VertexAttr *at = &s_gpu.attr[a];
+            if (at->size && at->offset)
+                s_backend->memory(at->offset, top * at->stride + attr_elem_bytes(at));
+        }
+    }
     /* RECOMP_PB_EXEC_VERBOSE only: a level draws a few thousand batches a
      * frame, and a line every 200 on unbuffered stderr was a sixth of the
      * NV2A thread in Nightfire's main game. Cached: this runs per batch. */
