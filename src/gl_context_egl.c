@@ -100,6 +100,17 @@ int nf_gl_window(int *w, int *h)
         return 0;
     eglQuerySurface(s_dpy, s_surf, EGL_WIDTH, &ew);
     eglQuerySurface(s_dpy, s_surf, EGL_HEIGHT, &eh);
+    /* switch-mesa answers 0x0: the NWindow knows its own size. */
+    if (ew <= 0 || eh <= 0) {
+        u32 nw = 0, nh = 0;
+        if (R_SUCCEEDED(nwindowGetDimensions(nwindowGetDefault(), &nw, &nh)) && nw && nh) {
+            ew = (EGLint)nw;
+            eh = (EGLint)nh;
+        } else {
+            ew = 1280;
+            eh = 720;
+        }
+    }
     *w = ew;
     *h = eh;
     return ew > 0 && eh > 0;

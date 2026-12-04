@@ -980,6 +980,10 @@ void nf_platform_init(int argc, char **argv, char *exe_dir, size_t cap)
 
     if (!load_env_file("nightfire_env.txt"))
         printf("[switch] no %s/nightfire_env.txt: default settings\n", s_dir);
+    /* Mesa does not create its shader cache folder. */
+    mkdir(nf_cache_dir(), 0755);
+    if (getenv("MESA_SHADER_CACHE_DIR"))
+        mkdir(getenv("MESA_SHADER_CACHE_DIR"), 0755);
     /* Last, over the settings: what the other image handed over. */
     if (handed) {
         load_env_file(NF_HANDOFF_FILE);

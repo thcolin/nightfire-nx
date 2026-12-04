@@ -73,3 +73,8 @@ NF_CLOCK_FORCE=1
 # The GL back end shows its frames on the default window itself; the SDL
 # window (1) is only the default with RECOMP_GPU_BACKEND=0.
 #RECOMP_FB_WINDOW=0
+
+# Mesa's own shader cache (a program takes 4 to 5 s to compile on the
+# console; cached, the next start reads it back).
+MESA_SHADER_CACHE_DIR=/switch/nightfire/cache
+MESA_GLSL_CACHE_DISABLE=false
