@@ -1,0 +1,5 @@
+game/
+*.iso
+*.xiso
+*.7z
+build/
