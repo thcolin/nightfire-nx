@@ -44,3 +44,12 @@ NF_CLOCK_FORCE=1
 # Seconds without guest progress before the watchdog reports (and ends the
 # run).
 #RECOMP_WATCHDOG_SECS=60
+
+# Sampling profiler: 1 samples the threads over 10% of a core at 1 kHz, 2
+# those over 2%, into prof.bin next to the NROs (prof_driving.bin for the
+# driving image), about 1 MB per 10 s. Read on the Mac with
+# tools/prof_report.py. The log always has "[perf] % of a core per thread"
+# every 10 s.
+#RECOMP_NX_PROFILE=1
+# Only from this many seconds after the image starts.
+#RECOMP_NX_PROFILE_AFTER=60

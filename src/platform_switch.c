@@ -176,11 +176,16 @@ static void log_flush(int locked_ok)
     }
 }
 
+static void thread_report(void);
+
 static void log_flusher(void *arg)
 {
+    unsigned n = 0;
     (void)arg;
     for (;;) {
         svcSleepThread(500000000ull);
+        if (++n % 20 == 0)
+            thread_report();
         log_flush(1);
     }
 }
@@ -525,16 +530,36 @@ static void clk_row_set(int dir)
  * handle, and libnx mutexes name their owner by that handle. */
 #define NX_MAX_THREADS 512
 static Handle s_threads[NX_MAX_THREADS];
+/* What each slot is named by in [perf] and [prof] lines: the function it
+ * runs (nf_nx_thread_entry renames a guest worker after its lifted
+ * routine), 0 for the main thread. */
+static uintptr_t s_entry[NX_MAX_THREADS];
 static volatile int s_next_load;
+static Thread s_prof_thread;            /* RECOMP_NX_PROFILE, below */
+static int s_prof_up;
 
-static void reg_add(Handle h)
+static void reg_add(Handle h, uintptr_t entry)
 {
     for (int i = 0; i < NX_MAX_THREADS; i++) {
         Handle z = 0;
         if (__atomic_compare_exchange_n(&s_threads[i], &z, h, 0,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            s_entry[i] = entry;
             return;
+        }
     }
+}
+
+/* kernel_bridge.c, on a guest worker's start: every one runs the same
+ * trampoline, so the slot takes the lifted routine's name instead. */
+void nf_nx_thread_entry(void *entry)
+{
+    Handle h = threadGetCurHandle();
+    for (int i = 0; i < NX_MAX_THREADS; i++)
+        if (s_threads[i] == h) {
+            s_entry[i] = (uintptr_t)entry;
+            return;
+        }
 }
 
 static void reg_del(Handle h)
@@ -583,7 +608,7 @@ static void *nx_thread_start(void *p)
     void *r;
 
     free(p);
-    reg_add(h);
+    reg_add(h, (uintptr_t)s.fn);
     nx_spread();
     r = s.fn(s.arg);
     reg_del(h);
@@ -628,6 +653,9 @@ static void nx_exit(void)
     int paused = 0;
 
     clk_restore();
+    /* First the profiler, which would let a thread it sampled run again. */
+    if (s_prof_up)
+        svcSetThreadActivity(s_prof_thread.handle, ThreadActivity_Paused);
     for (int i = 0; i < NX_MAX_THREADS; i++) {
         Handle h = s_threads[i];
         if (h && h != self
@@ -647,6 +675,212 @@ static void nx_exit(void)
     log_flush(0);
     /* Not exit's stdio cleanup: a paused thread may hold a stream's lock. */
     _exit(0);
+}
+
+/* ── Per-thread CPU use, and the sampling profiler ─────────────────
+ *
+ * The console has no profiler, and an emulator's costs are not the
+ * console's. Every 10 s the log gets how much of a core each registered
+ * thread used, as Horizon counts it ("[perf] % of a core per thread": entry
+ * offset=percent, 1% and up), which tells a busy GPU thread from a busy
+ * audio or guest thread.
+ *
+ * RECOMP_NX_PROFILE=1: a thread above every other one wakes every
+ * millisecond, pauses each busy thread (svcSetThreadActivity), reads its pc,
+ * lr and the return addresses of 5 frames up the x29 chain with
+ * svcGetThreadContext3, and lets it run again. "Busy" is decided again every
+ * 100 ms from the thread tick counts: over 10% of a core (=2: over 2%).
+ * Samples go to <folder>/prof.bin (prof_driving.bin for the driving image)
+ * every 10 s as 32-byte records (thread slot, time, pc, lr, 5 return
+ * addresses, as offsets into the NRO, which are ELF addresses), and the log
+ * names the slots ("[prof] slots:"); tools/prof_report.py turns the file into
+ * per-thread function tables with the ELF. RECOMP_NX_PROFILE_AFTER=<s>:
+ * only from <s> seconds after start. Costs a few percent of one core.
+ * Adapted from flatout2-sw's src/switch_nx.c. */
+
+#ifdef NIGHTFIRE_DRIVING
+#define PROF_FILE "prof_driving.bin"
+#else
+#define PROF_FILE "prof.bin"
+#endif
+
+/* The NRO load address: _start, the first instruction (ELF address 0). Not
+ * __start__, an absolute 0 that is not relocated. */
+extern void _start(void);
+
+static u32 prof_off(u64 a)
+{
+    u64 b = (u64)(uintptr_t)&_start;
+    return a >= b && a - b < 0xFFFFFFFFull ? (u32)(a - b) : 0xFFFFFFFFu;
+}
+
+/* Thread ticks count at 19.2 MHz, like the system tick. */
+static int thread_ticks(Handle h, u64 *out)
+{
+    return R_SUCCEEDED(svcGetInfo(out, InfoType_ThreadTickCount, h, (u64)-1))
+        || R_SUCCEEDED(svcGetInfo(out, InfoType_ThreadTickCountDeprecated, h, (u64)-1));
+}
+
+static void thread_report(void)
+{
+    static u64 last[NX_MAX_THREADS];
+    static u64 t_last;
+    u64 now = armGetSystemTick(), span = now - t_last;
+    char line[1024];
+    int len, live = 0, failed = 0;
+
+    len = snprintf(line, sizeof line, "[perf] %% of a core per thread:");
+    for (int i = 0; i < NX_MAX_THREADS; i++) {
+        Handle h = s_threads[i];
+        u64 t = 0, d;
+        if (!h)
+            continue;
+        live++;
+        if (!thread_ticks(h, &t)) {
+            failed++;
+            continue;
+        }
+        d = t - last[i];
+        last[i] = t;
+        if (!t_last || d * 100 < span || len > (int)sizeof line - 40)
+            continue;                                   /* under 1% */
+        len += snprintf(line + len, sizeof line - len, " %s%x=%.0f",
+                        s_entry[i] ? "" : "main:",
+                        s_entry[i] ? prof_off(s_entry[i]) : 0u, 100.0 * d / span);
+    }
+    if (t_last && live && failed == live)
+        snprintf(line + len, sizeof line - len, " (thread tick counts unavailable)");
+    if (t_last)
+        fprintf(stderr, "%s\n", line);
+    t_last = now;
+}
+
+typedef struct { u16 slot, when; u32 pc, lr, ret[5]; } ProfSample;   /* 32 bytes */
+#define PROF_MAX 120000
+#define PROF_FRAMES 5
+static ProfSample *s_prof;
+static unsigned s_prof_n;
+static int s_prof_all;          /* RECOMP_NX_PROFILE=2 */
+static u64 s_prof_after;        /* RECOMP_NX_PROFILE_AFTER, in ticks since start */
+static char s_prof_path[300];
+
+static void prof_flush(void)
+{
+    FILE *f;
+    if (!s_prof_n)
+        return;
+    if ((f = fopen(s_prof_path, "ab")) != NULL) {
+        fwrite(s_prof, sizeof s_prof[0], s_prof_n, f);
+        fclose(f);
+    }
+    fprintf(stderr, "[prof] %u samples written\n", s_prof_n);
+    s_prof_n = 0;
+}
+
+static void prof_thread(void *arg)
+{
+    static u64 last_ticks[NX_MAX_THREADS];
+    static Handle h[NX_MAX_THREADS];
+    static u8 busy[NX_MAX_THREADS];
+    u64 t_list = 0, t_flush = armGetSystemTick(), freq = armGetSystemTickFreq();
+    (void)arg;
+    remove(s_prof_path);
+    for (;;) {
+        u64 now;
+        int i;
+        svcSleepThread(1000000ull);
+        now = armGetSystemTick();
+        if (now - s_t0 < s_prof_after) {
+            t_flush = now;
+            continue;
+        }
+        if (now - t_list > freq / 10) {                 /* who is busy */
+            u64 span = now - t_list;
+            int counted = 0;
+            for (i = 0; i < NX_MAX_THREADS; i++) {
+                u64 t = 0;
+                h[i] = s_threads[i];
+                if (!h[i] || !thread_ticks(h[i], &t))
+                    t = 0;
+                counted |= t != 0;
+                busy[i] = h[i] && t_list
+                          && (t - last_ticks[i]) * (s_prof_all ? 50 : 10) > span;
+                last_ticks[i] = t;
+            }
+            if (!counted)          /* no tick counts (an emulator): the main thread */
+                for (i = 0; i < NX_MAX_THREADS; i++)
+                    busy[i] = h[i] == envGetMainThreadHandle();
+            t_list = now;
+        }
+        for (i = 0; i < NX_MAX_THREADS && s_prof_n < PROF_MAX; i++) {
+            ThreadContext ctx;
+            /* A thread that ended since: its handle is closed and the call
+             * fails. */
+            if (!busy[i] || R_FAILED(svcSetThreadActivity(h[i], ThreadActivity_Paused)))
+                continue;
+            if (R_SUCCEEDED(svcGetThreadContext3(&ctx, h[i]))) {
+                ProfSample *o = &s_prof[s_prof_n++];
+                MemoryInfo mi;
+                u32 pi;
+                o->slot = (u16)i;
+                /* 10 ms units since start: wraps after 655 s */
+                o->when = (u16)((armGetSystemTick() - s_t0) / (freq / 100));
+                o->pc = prof_off(ctx.pc.x);
+                o->lr = prof_off(ctx.lr);
+                memset(o->ret, 0xFF, sizeof o->ret);
+                /* The x29 chain, within the stack's own mapping: the thread
+                 * is paused, and its stack is our memory. */
+                if ((ctx.fp & 7) == 0 && R_SUCCEEDED(svcQueryMemory(&mi, &pi, ctx.fp))
+                        && (mi.perm & Perm_R)) {
+                    u64 fp = ctx.fp, lo = mi.addr, hi = mi.addr + mi.size;
+                    for (int k = 0; k < PROF_FRAMES && fp >= lo && fp + 16 <= hi && !(fp & 7);
+                         k++) {
+                        const u64 *fr = (const u64 *)(uintptr_t)fp;
+                        o->ret[k] = prof_off(fr[1]);
+                        if (fr[0] <= fp)
+                            break;
+                        fp = fr[0];
+                    }
+                }
+            }
+            svcSetThreadActivity(h[i], ThreadActivity_Runnable);
+        }
+        if (now - t_flush > freq * 10) {
+            char line[1024];
+            int len = snprintf(line, sizeof line, "[prof] slots:");
+            for (i = 0; i < NX_MAX_THREADS && len < (int)sizeof line - 24; i++)
+                if (s_threads[i])
+                    len += snprintf(line + len, sizeof line - len, " %d=%x", i,
+                                    s_entry[i] ? prof_off(s_entry[i]) : 0u);
+            fprintf(stderr, "%s\n", line);
+            prof_flush();
+            t_flush = armGetSystemTick();
+        }
+    }
+}
+
+static void prof_start(void)
+{
+    const char *e = getenv("RECOMP_NX_PROFILE");
+    if (!e || (*e != '1' && *e != '2'))
+        return;
+    s_prof_all = *e == '2';
+    /* A problem that starts late in a long session: the file grows about
+     * 1 MB per 10 s. */
+    if ((e = getenv("RECOMP_NX_PROFILE_AFTER")) && atoi(e) > 0)
+        s_prof_after = (u64)atoi(e) * armGetSystemTickFreq();
+    snprintf(s_prof_path, sizeof s_prof_path, "%s/" PROF_FILE, s_dir);
+    /* Off by default: the 3.8 MB buffer only when asked for. 0x2A: above
+     * every game and host thread, so it samples on time. */
+    if (!(s_prof = (ProfSample *)malloc(PROF_MAX * sizeof *s_prof))
+            || R_FAILED(threadCreate(&s_prof_thread, prof_thread, NULL, NULL, 0x4000, 0x2A, -2))
+            || R_FAILED(threadStart(&s_prof_thread))) {
+        fprintf(stderr, "[prof] could not start the profiler thread\n");
+        return;
+    }
+    s_prof_up = 1;
+    fprintf(stderr, "[prof] sampling busy threads at 1 kHz into %s (NRO base %p)\n",
+            s_prof_path, (void *)&_start);
 }
 
 /* ── Crashes ───────────────────────────────────────────────────── */
@@ -680,6 +914,7 @@ void nf_platform_init(int argc, char **argv, char *exe_dir, size_t cap)
     int handed;
 
     s_t0 = armGetSystemTick();
+    reg_add(envGetMainThreadHandle(), 0);
     if (argc > 0 && argv[0] && strncmp(argv[0], "sdmc:/", 6) == 0) {
         char *slash;
         snprintf(s_dir, sizeof s_dir, "%s", argv[0]);
@@ -736,6 +971,7 @@ void nf_platform_init(int argc, char **argv, char *exe_dir, size_t cap)
         extern void xbox_OverlayAddRow(const char *, void (*)(char *, size_t), void (*)(int));
         xbox_OverlayAddRow("CLOCKS", clk_row_get, clk_row_set);
     }
+    prof_start();
 }
 
 /* prog: <folder>/nightfire or <folder>/nightfire_driving (main.c). hbloader

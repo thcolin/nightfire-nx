@@ -775,6 +775,14 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
 
     if (trace_wait < 0)
         trace_wait = getenv("RECOMP_TRACE_WAIT_RESULTS") != NULL;
+#if defined(__SWITCH__)
+    {
+        /* platform_switch.c: [perf] and [prof] name this thread by its
+         * lifted routine rather than the trampoline every worker shares. */
+        void nf_nx_thread_entry(void *entry);
+        nf_nx_thread_entry((void *)fn);
+    }
+#endif
 
     /* Own register set (RECOMP_TLS), own simulated stack -- and own TIB.
      *
