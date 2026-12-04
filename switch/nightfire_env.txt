@@ -64,3 +64,12 @@ NF_CLOCK_FORCE=1
 # 1: glGetError after every clear, draw, flip and sync (first 50 logged),
 # each new texture logged, every [GPUBE] line flushed at once.
 #RECOMP_GPUBE_CHECK=1
+# 1: the GL back end waits for vblank at each swap (eglSwapInterval 1). By
+# default it does not: the title paces itself.
+#RECOMP_GPUBE_VSYNC=1
+# 0: no program cache (linked GL programs kept in cache/ beside the NROs,
+# which saves seconds of shader compiling per program after the first run).
+#RECOMP_GPUBE_PROGRAM_CACHE=0
+# The GL back end shows its frames on the default window itself; the SDL
+# window (1) is only the default with RECOMP_GPU_BACKEND=0.
+#RECOMP_FB_WINDOW=0

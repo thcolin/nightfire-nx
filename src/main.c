@@ -329,7 +329,17 @@ static void nf_setup(void)
     nf_default("RECOMP_PB_EXEC", "1");
     nf_default("RECOMP_TITLE_KEVENTS", "1");
     nf_default("RECOMP_PB_REPORT_MS", "10000");
+#ifdef __SWITCH__
+    /* The GL back end shows its frames itself, on the default NWindow
+     * (gl_context_egl.c): no SDL window beside it, unless the CPU
+     * rasteriser draws. */
+    {
+        const char *gb = getenv("RECOMP_GPU_BACKEND");
+        nf_default("RECOMP_FB_WINDOW", gb && *gb == '0' ? "1" : "0");
+    }
+#else
     nf_default("RECOMP_FB_WINDOW", "1");
+#endif
     nf_default("RECOMP_D3D_PRESENT", "1");
     nf_default("RECOMP_USB", "1");
     nf_default("RECOMP_USB_PADS", "4");

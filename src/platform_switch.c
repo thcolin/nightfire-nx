@@ -931,6 +931,14 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
      * report (every thread, the module map) to /atmosphere/crash_reports. */
 }
 
+/* The GL program cache's folder (nightfire.h). */
+const char *nf_cache_dir(void)
+{
+    static char dir[300];
+    snprintf(dir, sizeof dir, "%s/cache", s_dir);
+    return dir;
+}
+
 /* ── The two calls main.c makes ────────────────────────────────── */
 
 #define NF_HANDOFF_FILE "nightfire_handoff.txt"

@@ -23,6 +23,17 @@ void nightfire_gpu_backend_register(void);
 int nf_gl_init(void);
 void *nf_gl_proc(const char *name);
 
+/* The context's window, where the platform gives the back end one to show
+ * its frames in (the Switch): its size in pixels, 1; else 0 and the back
+ * end only draws into guest memory (macOS: the SDL window shows that).
+ * nf_gl_swap shows what was drawn to it. */
+int nf_gl_window(int *w, int *h);
+void nf_gl_swap(void);
+
+/* A folder for files kept from run to run (the GL program cache):
+ * cache/ beside the executable. */
+const char *nf_cache_dir(void);
+
 int nf_enhanced(void);
 
 #endif

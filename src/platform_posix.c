@@ -11,6 +11,8 @@
 
 #include "nightfire.h"
 
+static char s_cache[PATH_MAX + 8] = "cache";
+
 void nf_platform_init(int argc, char **argv, char *exe_dir, size_t cap)
 {
     char path[PATH_MAX], real[PATH_MAX], *slash;
@@ -28,6 +30,12 @@ void nf_platform_init(int argc, char **argv, char *exe_dir, size_t cap)
         *slash = 0;
         snprintf(exe_dir, cap, "%s", real);
     }
+    snprintf(s_cache, sizeof s_cache, "%s/cache", exe_dir);
+}
+
+const char *nf_cache_dir(void)
+{
+    return s_cache;
 }
 
 void nf_platform_exec(const char *prog)

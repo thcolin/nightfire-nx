@@ -1,17 +1,21 @@
 /*
  * The GL context of the GL back end (nv2a_gl_backend.c) on the Switch.
  *
- * Desktop GL 4.1 core through switch-mesa's EGL, offscreen as on macOS
- * (gl_context_cgl.c): the back end draws into framebuffer objects only and
- * the SDL window shows guest memory, so the context needs no drawable. It is
- * made current without a surface (EGL_KHR_surfaceless_context), or on a
- * 16x16 pbuffer where the driver refuses that. switch-mesa has no pbuffer
- * config: a window config, used surfaceless, then. SDL keeps the default
- * NWindow for its own renderer, so this context must not take it.
+ * Desktop GL 4.1 core through switch-mesa's EGL, on a window surface on the
+ * default NWindow, the way the other Switch ports draw: the back end draws
+ * into framebuffer objects, and at every flip shows the finished surface on
+ * this window itself (nf_gl_window, nf_gl_swap). There is no SDL window
+ * beside it (main.c sets RECOMP_FB_WINDOW=0): a second context next to SDL's
+ * GLES renderer, surfaceless, took the process down at the first movie frame
+ * with no report.
  *
  * Created the first time it is asked for and made current on the calling
- * thread (the NV2A thread); a later call only makes it current again. The
- * display is the one SDL initialised too: it is never terminated here.
+ * thread (the NV2A thread); a later call only makes it current again.
+ *
+ * The window is 1920x1080 when the console starts docked, 1280x720 in the
+ * hand; the system scales it if the mode changes later.
+ * RECOMP_GPUBE_VSYNC=1 waits for vblank at each swap (eglSwapInterval 1);
+ * by default it does not, as the title paces itself with its flip hold.
  */
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -36,8 +40,8 @@ int nf_gl_init(void)
     if (s_ctx == EGL_NO_CONTEXT) {
         static const EGLint cfg_attr[] = {
             EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
-            EGL_SURFACE_TYPE,    EGL_PBUFFER_BIT,
-            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+            EGL_SURFACE_TYPE,    EGL_WINDOW_BIT,
+            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
             EGL_NONE
         };
         static const EGLint ctx_attr[] = {
@@ -46,9 +50,15 @@ int nf_gl_init(void)
             EGL_CONTEXT_MINOR_VERSION_KHR, 1,
             EGL_NONE
         };
+        NWindow *win = nwindowGetDefault();
         EGLConfig cfg;
-        EGLint n = 0;
+        EGLint n = 0, w = 0, h = 0;
+        const char *e = getenv("RECOMP_GPUBE_VSYNC");
 
+        if (appletGetOperationMode() == AppletOperationMode_Console)
+            nwindowSetDimensions(win, 1920, 1080);
+        else
+            nwindowSetDimensions(win, 1280, 720);
         s_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
         if (s_dpy == EGL_NO_DISPLAY)
             return egl_fail("eglGetDisplay");
@@ -56,39 +66,23 @@ int nf_gl_init(void)
             return egl_fail("eglInitialize");
         if (!eglBindAPI(EGL_OPENGL_API))
             return egl_fail("eglBindAPI(EGL_OPENGL_API)");
-        /* switch-mesa lists window configs only: without a pbuffer one,
-         * any desktop-GL config, then current without a surface. */
-        if (!eglChooseConfig(s_dpy, cfg_attr, &cfg, 1, &n) || n < 1) {
-            static const EGLint any_attr[] = {
-                EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
-                EGL_SURFACE_TYPE,    EGL_WINDOW_BIT,
-                EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
-                EGL_NONE
-            };
-            if (!eglChooseConfig(s_dpy, any_attr, &cfg, 1, &n) || n < 1)
-                return egl_fail("eglChooseConfig");
-        }
+        if (!eglChooseConfig(s_dpy, cfg_attr, &cfg, 1, &n) || n < 1)
+            return egl_fail("eglChooseConfig");
+        s_surf = eglCreateWindowSurface(s_dpy, cfg, (EGLNativeWindowType)win, NULL);
+        if (s_surf == EGL_NO_SURFACE)
+            return egl_fail("eglCreateWindowSurface");
         s_ctx = eglCreateContext(s_dpy, cfg, EGL_NO_CONTEXT, ctx_attr);
         if (s_ctx == EGL_NO_CONTEXT)
             return egl_fail("eglCreateContext (GL 4.1 core)");
-        /* NF_GL_WINDOW=1 (diagnostic, with RECOMP_FB_WINDOW=0): the default
-         * NWindow as this context's surface, the way the other ports draw. */
-        if (getenv("NF_GL_WINDOW") && *getenv("NF_GL_WINDOW") == '1') {
-            s_surf = eglCreateWindowSurface(s_dpy, cfg, (EGLNativeWindowType)nwindowGetDefault(), NULL);
-            if (s_surf == EGL_NO_SURFACE)
-                return egl_fail("eglCreateWindowSurface");
-        } else if (!eglMakeCurrent(s_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s_ctx)) {
-            static const EGLint pb_attr[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
-            s_surf = eglCreatePbufferSurface(s_dpy, cfg, pb_attr);
-            if (s_surf == EGL_NO_SURFACE)
-                return egl_fail("eglCreatePbufferSurface");
-        }
-        fprintf(stderr, "[GPUBE] EGL GL 4.1 core context, %s\n",
-                s_surf == EGL_NO_SURFACE ? "surfaceless" : "on a 16x16 pbuffer");
+        if (!eglMakeCurrent(s_dpy, s_surf, s_surf, s_ctx))
+            return egl_fail("eglMakeCurrent");
+        eglSwapInterval(s_dpy, e && *e == '1' ? 1 : 0);
+        eglQuerySurface(s_dpy, s_surf, EGL_WIDTH, &w);
+        eglQuerySurface(s_dpy, s_surf, EGL_HEIGHT, &h);
+        fprintf(stderr, "[GPUBE] EGL GL 4.1 core context on the default window, %dx%d, "
+                        "swap interval %d\n", w, h, e && *e == '1' ? 1 : 0);
+        return 1;
     }
-    /* Per thread: SDL binds GLES on its own thread. */
-    if (!eglBindAPI(EGL_OPENGL_API))
-        return egl_fail("eglBindAPI(EGL_OPENGL_API)");
     if (!eglMakeCurrent(s_dpy, s_surf, s_surf, s_ctx))
         return egl_fail("eglMakeCurrent");
     return 1;
@@ -97,4 +91,21 @@ int nf_gl_init(void)
 void *nf_gl_proc(const char *name)
 {
     return (void *)eglGetProcAddress(name);
+}
+
+int nf_gl_window(int *w, int *h)
+{
+    EGLint ew = 0, eh = 0;
+    if (s_surf == EGL_NO_SURFACE)
+        return 0;
+    eglQuerySurface(s_dpy, s_surf, EGL_WIDTH, &ew);
+    eglQuerySurface(s_dpy, s_surf, EGL_HEIGHT, &eh);
+    *w = ew;
+    *h = eh;
+    return ew > 0 && eh > 0;
+}
+
+void nf_gl_swap(void)
+{
+    eglSwapBuffers(s_dpy, s_surf);
 }

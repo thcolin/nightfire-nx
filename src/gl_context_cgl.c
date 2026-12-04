@@ -42,3 +42,13 @@ int nf_gl_init(void)
     }
     return CGLSetCurrentContext(s_ctx) == kCGLNoError;
 }
+
+/* Offscreen: the SDL window shows guest memory. */
+int nf_gl_window(int *w, int *h)
+{
+    (void)w;
+    (void)h;
+    return 0;
+}
+
+void nf_gl_swap(void) {}
