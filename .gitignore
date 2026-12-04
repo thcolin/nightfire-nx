@@ -10,3 +10,6 @@ work/
 switch_sd/
 dist/
 __pycache__/
+game
+.venv
+runs/

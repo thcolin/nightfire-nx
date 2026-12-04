@@ -1893,6 +1893,18 @@ static void bridge_HalReturnToFirmware(void)
                     target = "nightfire_driving.exe";
                 else if (_stricmp(xbe, "default.xbe") == 0)
                     target = "nightfire.exe";
+#if !defined(_WIN32)
+                /* Elsewhere the game layer starts the other image (exec on a
+                 * desktop, the next homebrew load on the Switch); the page
+                 * travels whole, the mission number sits past "Default". */
+                if (target) {
+                    extern void xbox_relaunch(const char *xbe, const char *path,
+                                              const uint8_t *page, size_t len);
+                    fprintf(stderr, "  [KERNEL] launching %s\n", xbe);
+                    fflush(stderr);
+                    xbox_relaunch(xbe, path, &BRIDGE_MEM8(page), 0x1000);
+                }
+#else
                 if (target) {
                 char runner[MAX_PATH];
                 DWORD n = GetModuleFileNameA(NULL, runner, sizeof(runner));
@@ -1996,6 +2008,7 @@ static void bridge_HalReturnToFirmware(void)
                             runner, (unsigned long)GetLastError());
                 }
                 }
+#endif
             }
         } else {
             fprintf(stderr, "  [KERNEL] no launch data page set\n");
@@ -6322,7 +6335,11 @@ static void bridge_KeWaitForMultipleObjects(void)
         for (i = 0; i < count; i++) {
             uint32_t object = objects_va ? BRIDGE_MEM32(objects_va + i * 4) : 0;
             uint32_t header = 0, signal = 0, size = 0;
+#ifdef _WIN32
             DWORD thread_id = GetThreadId(handles[i]);
+#else
+            DWORD thread_id = 0;
+#endif
 
             if ((object >= 0x00010000u && object < 0x04000000u) ||
             (object >= 0x80000000u && object < 0x84000000u)) {

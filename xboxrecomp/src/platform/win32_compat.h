@@ -94,6 +94,20 @@ LONG InterlockedOr(volatile LONG *Destination, LONG Value);
 LONG InterlockedCompareExchange(volatile LONG *Dest, LONG Exchange, LONG Comparand);
 LONGLONG InterlockedCompareExchange64(volatile LONGLONG *Dest, LONGLONG Exchange, LONGLONG Comparand);
 PVOID InterlockedCompareExchangePointer(PVOID volatile *Dest, PVOID Exchange, PVOID Comparand);
+static inline LONGLONG InterlockedExchange64(volatile LONGLONG *Target, LONGLONG Value)
+{ return __atomic_exchange_n(Target, Value, __ATOMIC_SEQ_CST); }
+static inline LONGLONG InterlockedExchangeAdd64(volatile LONGLONG *Addend, LONGLONG Value)
+{ return __atomic_fetch_add(Addend, Value, __ATOMIC_SEQ_CST); }
+
+#if defined(__aarch64__)
+#define YieldProcessor() __asm__ __volatile__("yield")
+#else
+#define YieldProcessor() __builtin_ia32_pause()
+#endif
+
+/* ---- System information ------------------------------------------------- */
+typedef struct { DWORD dwNumberOfProcessors; } SYSTEM_INFO;
+VOID GetSystemInfo(SYSTEM_INFO *si);
 
 /* ---- Critical sections ------------------------------------------------- */
 VOID InitializeCriticalSection(LPCRITICAL_SECTION cs);

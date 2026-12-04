@@ -276,9 +276,13 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
 
     switch (ValueIndex) {
     case XC_LANGUAGE:
-        /* English = 1 */
+        /* The dashboard language: RECOMP_LANGUAGE (1 English, 2 Japanese,
+         * 3 German, 4 French, 5 Spanish, 6 Italian, 7 Korean, 8 Chinese,
+         * 9 Portuguese), English when unset or out of range. */
         if (ValueLength >= sizeof(ULONG)) {
-            *(PULONG)Value = 1;
+            const char *e = getenv("RECOMP_LANGUAGE");
+            unsigned long lang = e ? strtoul(e, NULL, 0) : 1;
+            *(PULONG)Value = lang >= 1 && lang <= 9 ? (ULONG)lang : 1;
             if (Type) *Type = 4; /* REG_DWORD */
             if (ResultLength) *ResultLength = sizeof(ULONG);
         }
