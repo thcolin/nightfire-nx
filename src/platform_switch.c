@@ -462,6 +462,40 @@ static void clk_apply(void)
         s_clk_thread_up = 1;
 }
 
+/* The overlay menu's CLOCKS row (xboxrecomp video/overlay.c): the rates the
+ * port set, or the system's; switching it raises them to 1785 / 768 / 1600
+ * MHz over any clock tool, or gives the old ones back. */
+static void clk_row_get(char *val, size_t n)
+{
+    u32 cpu = 0, gpu = 0;
+    if (s_clk_rst < 0) {
+        snprintf(val, n, "SYSTEM");
+        return;
+    }
+    if (s_clk[0].open || !s_clk_rst)
+        clk_get(0, &cpu);
+    if (s_clk[1].open || !s_clk_rst)
+        clk_get(1, &gpu);
+    snprintf(val, n, "CPU %u GPU %u", cpu / 1000000u, gpu / 1000000u);
+}
+
+static void clk_row_set(int dir)
+{
+    (void)dir;
+    if (s_clk_rst >= 0) {
+        clk_restore();
+        return;
+    }
+    setenv("NF_CPU_MHZ", "1785", 1);
+    setenv("NF_GPU_MHZ", "768", 1);
+    setenv("NF_MEM_MHZ", "1600", 1);
+    setenv("NF_CLOCK_FORCE", "1", 1);
+    s_clk_stop = 0;
+    for (int i = 0; i < 3; i++)
+        s_clk[i].open = 0, s_clk[i].set_hz = 0, s_clk[i].fights = 0;
+    clk_apply();
+}
+
 /* ── Threads, and leaving ──────────────────────────────────────────
  *
  * hbloader runs the next NRO in this same process once main() returns, and
@@ -637,18 +671,24 @@ void nf_platform_init(int argc, char **argv, char *exe_dir, size_t cap)
             *slash = 0;
         else
             snprintf(s_dir, sizeof s_dir, NF_DIR_DEFAULT);
+        /* Sent by hbmenu's netloader the NRO lands in sdmc:/switch/, away
+         * from the game: the default folder then. */
+        {
+            char game[320];
+            snprintf(game, sizeof game, "%s/game", s_dir);
+            if (stat(game, &st) != 0)
+                snprintf(s_dir, sizeof s_dir, NF_DIR_DEFAULT);
+        }
     }
     snprintf(exe_dir, cap, "%s", s_dir);
     mkdir(s_dir, 0755);
     snprintf(handoff, sizeof handoff, "%s/" NF_HANDOFF_FILE, s_dir);
     handed = stat(handoff, &st) == 0;
 
-    socketInitializeDefault();
-    if (nxlinkStdio() < 0) {
-        socketExit();
-        if (!log_open(handed))
-            fprintf(stderr, "[switch] log device unavailable\n");
-    }
+    /* The log file always: sent by a netloader that is no nxlink client
+     * (the test harness), nxlinkStdio took stdout away from it. */
+    if (!log_open(handed))
+        fprintf(stderr, "[switch] log device unavailable\n");
     atexit(nx_exit);
 
     if (!load_env_file("nightfire_env.txt"))
@@ -676,6 +716,10 @@ void nf_platform_init(int argc, char **argv, char *exe_dir, size_t cap)
                (unsigned long)(total >> 20), (unsigned long)(used >> 20));
     }
     clk_apply();
+    {
+        extern void xbox_OverlayAddRow(const char *, void (*)(char *, size_t), void (*)(int));
+        xbox_OverlayAddRow("CLOCKS", clk_row_get, clk_row_set);
+    }
 }
 
 /* prog: <folder>/nightfire or <folder>/nightfire_driving (main.c). hbloader

@@ -5653,8 +5653,16 @@ static void bridge_NtDeviceIoControlFile(void)
             return;
         }
         size.QuadPart = 0;
-        if (h && h != INVALID_HANDLE_VALUE)
-            GetFileSizeEx(h, &size);
+        if (h && h != INVALID_HANDLE_VALUE) {
+#ifndef _WIN32
+            extern uint64_t xbox_partition_image_bytes(const char *path);
+            uint64_t table = xbox_partition_image_bytes(w32_handle_path(h));
+            if (table)
+                size.QuadPart = (LONGLONG)table;
+            else
+#endif
+                GetFileSizeEx(h, &size);
+        }
         BRIDGE_MEM32(out_va +  0) = 0;                       /* StartingOffset */
         BRIDGE_MEM32(out_va +  4) = 0;
         BRIDGE_MEM32(out_va +  8) = (uint32_t)size.LowPart;  /* PartitionLength */

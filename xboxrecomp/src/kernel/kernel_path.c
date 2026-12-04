@@ -15,6 +15,9 @@
 #include "kernel.h"
 #include <stdio.h>
 #include <string.h>
+#ifndef _WIN32
+#include <strings.h>
+#endif
 #include <ctype.h>
 #include <stdlib.h>
 
@@ -254,6 +257,24 @@ static const uint64_t s_part_sectors[6] = {
     0x00177000ull, /* 4: Y: cache                     */
     0x00177000ull, /* 5: Z: cache                     */
 };
+
+/* The size of the partition device a host image stands for, in bytes, from
+ * the table: 0 when path is no PartitionN.img or is the whole disk. The image
+ * file itself can be shorter (never sized on a FAT card), and a title that
+ * sees a partition smaller than the table boots to the dashboard with
+ * "invalid hard disk". */
+uint64_t xbox_partition_image_bytes(const char *path)
+{
+    const char *b = path ? strrchr(path, '/') : NULL;
+    const char *w = path ? strrchr(path, '\\') : NULL;
+    if (w > b)
+        b = w;
+    b = b ? b + 1 : path;
+    if (!b || strncasecmp(b, "Partition", 9) != 0 || b[9] < '1' || b[9] > '5'
+            || strcasecmp(b + 10, ".img") != 0)
+        return 0;
+    return s_part_sectors[b[9] - '0'] * 512ull;
+}
 
 static void put_le32(unsigned char *p, uint32_t v)
 {
