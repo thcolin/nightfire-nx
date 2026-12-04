@@ -53,18 +53,31 @@ static u64 s_t0;
 static Mutex  s_log_lock;
 static char  *s_log_buf;
 static size_t s_log_len;
-static int    s_log_fd = -1;
+static int    s_log_fd = -1;          /* >= 0 once the file exists */
 static int    s_log_bol = 1;
+static char   s_log_path[300];
 
-static void log_drain_locked(void)
+/* Opened and closed at every write: Horizon refuses to read a file another
+ * process holds open, and the log is read over FTP while the game runs. */
+static void log_write_all(const char *p, size_t n)
 {
+    int fd = open(s_log_path, O_WRONLY | O_APPEND);
     size_t off = 0;
-    while (off < s_log_len) {
-        ssize_t w = write(s_log_fd, s_log_buf + off, s_log_len - off);
+    if (fd < 0)
+        return;
+    while (off < n) {
+        ssize_t w = write(fd, p + off, n - off);
         if (w <= 0)
             break;
         off += (size_t)w;
     }
+    close(fd);
+}
+
+static void log_drain_locked(void)
+{
+    if (s_log_len)
+        log_write_all(s_log_buf, s_log_len);
     s_log_len = 0;
 }
 
@@ -73,7 +86,7 @@ static void log_put_locked(const char *p, size_t n)
     if (s_log_len + n > LOG_CAP)
         log_drain_locked();
     if (n > LOG_CAP) {
-        (void)!write(s_log_fd, p, n);
+        log_write_all(p, n);
         return;
     }
     memcpy(s_log_buf + s_log_len, p, n);
@@ -180,7 +193,10 @@ static int log_open(int append)
 
     snprintf(path, sizeof path, "%s/nightfire_log.txt", s_dir);
     s_log_buf = (char *)malloc(LOG_CAP);
+    snprintf(s_log_path, sizeof s_log_path, "%s", path);
     s_log_fd = open(path, O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC), 0644);
+    if (s_log_fd >= 0)
+        close(s_log_fd);
     if (!s_log_buf || s_log_fd < 0 || AddDevice(&s_log_dev) < 0)
         return 0;
     if (!freopen("log:", "w", stdout))
