@@ -888,8 +888,34 @@ static void prof_start(void)
 alignas(16) u8 __nx_exception_stack[0x4000];
 u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
 
+/* What is still in the RAM log, then one line, without stdio or the log's
+ * lock: the thread that stopped may hold either. */
+static void log_last_words(const char *line)
+{
+    if (s_log_fd < 0)
+        return;
+    log_drain_locked();
+    log_write_all(line, strlen(line));
+}
+
+void __real_abort(void);
+void __wrap_abort(void)
+{
+    char line[160];
+    snprintf(line, sizeof line, "[ABORT] abort() called from 0x%lx (nf_platform_init at %p)\n",
+             (unsigned long)__builtin_return_address(0), (void *)nf_platform_init);
+    log_last_words(line);
+    __real_abort();
+    for (;;) {}
+}
+
 void __libnx_exception_handler(ThreadExceptionDump *ctx)
 {
+    char line[200];
+    snprintf(line, sizeof line, "[CRASH] exception %u at PC=0x%lx far=0x%lx lr=0x%lx\n",
+             ctx->error_desc, (unsigned long)ctx->pc.x, (unsigned long)ctx->far.x,
+             (unsigned long)ctx->lr.x);
+    log_last_words(line);
     fprintf(stderr, "[CRASH] exception %u at PC=0x%lx far=0x%lx (guest VA 0x%08X)\n",
             ctx->error_desc, (unsigned long)ctx->pc.x, (unsigned long)ctx->far.x,
             (uint32_t)(ctx->far.x - (uintptr_t)g_xbox_mem_offset));

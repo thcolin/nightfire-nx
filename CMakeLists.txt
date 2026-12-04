@@ -93,6 +93,7 @@ if(NINTENDO_SWITCH)
         # out, and SDL's audio thread above the time-sliced priority.
         target_link_options(${t} PRIVATE
             "LINKER:--wrap=pthread_create"
+            "LINKER:--wrap=abort"
             "LINKER:--wrap=SDL_SYS_SetThreadPriority")
         if(NF_SWITCH_ICON)
             nx_create_nro(${t} NACP "${NF_NACP}" ICON "${NF_SWITCH_ICON}")
