@@ -1305,6 +1305,9 @@ static int ub_put(GLuint binding, const void *data, uint32_t bytes)
 
 typedef struct {
     uint32_t va, pitch, bpp, w, h;
+    /* Drawn at tw x th: w / sx by h / sy, sx and sy the anti-aliasing
+     * factors left out (aa_1x), else 1 and the title's size. */
+    uint32_t tw, th, sx, sy;
     GLuint tex;
     GLuint pbo;                 /* the copy on its way to guest memory (rt_queue) */
     int dirty;                  /* GPU holds drawing guest memory lacks */
@@ -1505,7 +1508,7 @@ static int rt_relayout_gpu(Rt *r, int swz)
     if (!relayout_gpu_ready())
         return 0;
     if (!r->relay)
-        r->relay = rt_new_tex(r->w, r->h, r->bpp);
+        r->relay = rt_new_tex(r->tw, r->th, r->bpp);
 
     /* A copy queued for memory holds the old layout, which memory would now
      * read wrongly; the surface itself holds the same bytes in the new one,
@@ -1549,7 +1552,7 @@ static int rt_relayout_gpu(Rt *r, int swz)
      * are bind's, which may be under way, so they are put back. */
     fbo_attach(s_cur_rt ? s_cur_rt->tex : 0, s_cur_ds ? s_cur_ds->rb : 0);
     if (s_cur_rt)
-        glViewport(0, 0, (GLsizei)s_cur_rt->w, (GLsizei)s_cur_rt->h);
+        glViewport(0, 0, (GLsizei)s_cur_rt->tw, (GLsizei)s_cur_rt->th);
     r->swz = swz;
     return 1;
 }
@@ -1570,7 +1573,7 @@ static GLuint rt_snapshot(Rt *r, uint32_t mode)
     if (!relayout_gpu_ready())
         return 0;
     if (!r->snap)
-        r->snap = rt_new_tex(r->w, r->h, r->bpp);
+        r->snap = rt_new_tex(r->tw, r->th, r->bpp);
     else if (r->snap_gen == r->gen && r->snap_mode == mode)
         return r->snap;         /* nothing drawn into it since */
     if (mode != 2)
@@ -1579,7 +1582,7 @@ static GLuint rt_snapshot(Rt *r, uint32_t mode)
     glUniform4ui(s_relay_rp, r->w, r->h, mx, my);
     glUniform1ui(s_relay_swz, mode);
     fbo_attach(r->snap, 0);
-    glViewport(0, 0, (GLsizei)r->w, (GLsizei)r->h);
+    glViewport(0, 0, (GLsizei)r->tw, (GLsizei)r->th);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
@@ -1593,7 +1596,7 @@ static GLuint rt_snapshot(Rt *r, uint32_t mode)
     glDrawArrays(GL_TRIANGLES, 0, 3);
     fbo_attach(s_cur_rt ? s_cur_rt->tex : 0, s_cur_ds ? s_cur_ds->rb : 0);
     if (s_cur_rt)
-        glViewport(0, 0, (GLsizei)s_cur_rt->w, (GLsizei)s_cur_rt->h);
+        glViewport(0, 0, (GLsizei)s_cur_rt->tw, (GLsizei)s_cur_rt->th);
     s_tm.snapshots++;
     r->snap_gen = r->gen;
     r->snap_mode = mode;
@@ -1605,7 +1608,7 @@ static int rt_read(Rt *r, uint8_t *out)
 {
     rt_read_fbo(r->tex);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-    glReadPixels(0, 0, (GLsizei)r->w, (GLsizei)r->h, rt_fmt(r->bpp), rt_type(r->bpp), out);
+    glReadPixels(0, 0, (GLsizei)r->tw, (GLsizei)r->th, rt_fmt(r->bpp), rt_type(r->bpp), out);
     return 1;
 }
 
@@ -1613,7 +1616,7 @@ static void rt_upload_lin(Rt *r, const void *px, uint32_t row_px)
 {
     tex_bind(UNIT_SCRATCH, GL_TEXTURE_2D, r->tex);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)row_px);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)r->w, (GLsizei)r->h,
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)r->tw, (GLsizei)r->th,
                     rt_fmt(r->bpp), rt_type(r->bpp), px);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 }
@@ -1911,7 +1914,7 @@ static void watch_guard(Rt *r, int on)
  * surface's memory and cannot sample the surface itself (tex_get). */
 static void rt_queue(Rt *r)
 {
-    uint32_t bytes = r->w * r->h * r->bpp;
+    uint32_t bytes = r->tw * r->th * r->bpp;
 
     if (!r->dirty)
         return;
@@ -1941,7 +1944,7 @@ static void rt_queue(Rt *r)
         glBindBuffer(GL_PIXEL_PACK_BUFFER, r->pbo);
     }
     rt_read_fbo(r->tex);
-    glReadPixels(0, 0, (GLsizei)r->w, (GLsizei)r->h, rt_fmt(r->bpp), rt_type(r->bpp), NULL);
+    glReadPixels(0, 0, (GLsizei)r->tw, (GLsizei)r->th, rt_fmt(r->bpp), rt_type(r->bpp), NULL);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     s_tm.reads++;
     s_tm.read_bytes += bytes;
@@ -1949,10 +1952,27 @@ static void rt_queue(Rt *r)
     r->pending = 1;
 }
 
+/* A surface drawn without its samples (aa_1x), to guest memory at the
+ * title's size: each pixel to the sx x sy samples it stands for. */
+static void rt_widen(const Rt *r, const uint8_t *src)
+{
+    uint32_t x, y;
+    for (y = 0; y < r->h; y++) {
+        const uint8_t *in = src + (size_t)(y / r->sy) * r->tw * r->bpp;
+        uint8_t *out = GUEST(r->va + y * r->pitch);
+        if (r->bpp == 4)
+            for (x = 0; x < r->w; x++)
+                ((uint32_t *)out)[x] = ((const uint32_t *)in)[x / r->sx];
+        else
+            for (x = 0; x < r->w; x++)
+                ((uint16_t *)out)[x] = ((const uint16_t *)in)[x / r->sx];
+    }
+}
+
 static void rt_complete_ex(Rt *r, int force)
 {
     const uint8_t *p;
-    uint32_t y, row = r->w * r->bpp;
+    uint32_t y, row = r->tw * r->bpp;
 
     if (!r->pending)
         return;
@@ -1970,7 +1990,7 @@ static void rt_complete_ex(Rt *r, int force)
     } else {
         double t0 = texstat_now_ms();
         glBindBuffer(GL_PIXEL_PACK_BUFFER, r->pbo);
-        p = (const uint8_t *)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, row * r->h,
+        p = (const uint8_t *)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, row * r->th,
                                               GL_MAP_READ_BIT);
         s_tm.read_ms += texstat_now_ms() - t0;
         if (!p) {
@@ -1980,9 +2000,11 @@ static void rt_complete_ex(Rt *r, int force)
     }
     if (r->swz)
         rt_swz_copy(r, (uint8_t *)p, row, 1);
-    else
+    else if (r->sx == 1 && r->sy == 1)
         for (y = 0; y < r->h; y++)
             memcpy(GUEST(r->va + y * r->pitch), p + (size_t)y * row, row);
+    else
+        rt_widen(r, p);
     if (p != r->rb) {
         glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
@@ -2029,6 +2051,22 @@ static void rt_upload(Rt *r)
         free(lin);
         return;
     }
+    if (r->sx != 1 || r->sy != 1) {
+        /* drawn without its samples: the first of each */
+        uint8_t *lin = (uint8_t *)malloc((size_t)r->tw * r->th * r->bpp);
+        uint32_t x, y;
+        if (!lin)
+            return;
+        for (y = 0; y < r->th; y++) {
+            const uint8_t *in = GUEST(r->va + y * r->sy * r->pitch);
+            uint8_t *out = lin + (size_t)y * r->tw * r->bpp;
+            for (x = 0; x < r->tw; x++)
+                memcpy(out + (size_t)x * r->bpp, in + (size_t)x * r->sx * r->bpp, r->bpp);
+        }
+        rt_upload_lin(r, lin, r->tw);
+        free(lin);
+        return;
+    }
     rt_upload_lin(r, GUEST(r->va), r->pitch / r->bpp);
 }
 
@@ -2042,6 +2080,32 @@ static void rt_free(Rt *r)
     free(r->rb);
     s_att_tex = ~0u;
     memset(r, 0, sizeof *r);
+}
+
+/* RECOMP_GPUBE_AA=1 (the default on the Switch; 2 elsewhere): a surface
+ * the title draws anti-aliased -- the driving image's 1280x480 back buffer,
+ * two samples a pixel across, which it filters down to the 640x480 it shows
+ * -- is drawn at the shown size, its samples left out: half the pixels to
+ * shade and write, and the title's filter pass reads the same pixel twice.
+ * Guest memory still holds the surface at the title's size: written back
+ * with each pixel doubled, read in with every other one. =2 draws every
+ * sample. Not in shadow mode, which compares with the CPU rasteriser. */
+static int aa_1x(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_GPUBE_AA");
+#ifdef __SWITCH__
+        on = !(e && e[0] == '2');
+#else
+        on = e && e[0] == '1';
+#endif
+        if (nv2a_backend_shadow())
+            on = 0;
+        if (on)
+            glog("[GPUBE] anti-aliased surfaces drawn at the shown size\n");
+    }
+    return on;
 }
 
 static Rt *rt_get(const Nv2aSurface *s)
@@ -2066,10 +2130,16 @@ static Rt *rt_get(const Nv2aSurface *s)
         if (r->tex && r->va == s->color_va && r->pitch == pitch
                 && r->bpp == s->bytes_per_pixel && r->h == h && r->swz == swz)
             return r;
-        /* The same bytes in the other layout (rt_relayout). */
+        /* The same bytes in the other layout (rt_relayout). A surface drawn
+         * at another size goes through guest memory instead: written back,
+         * and the new one reads it in. */
         if (r->tex && r->va == s->color_va && r->bpp == s->bytes_per_pixel
                 && r->w == w && r->h == h && r->swz != swz
                 && r->pitch == w * r->bpp && pitch == w * r->bpp) {
+            if (r->tw != r->w || r->th != r->h) {
+                victim = r;
+                break;
+            }
             rt_relayout(r, swz);
             return r;
         }
@@ -2083,7 +2153,14 @@ static Rt *rt_get(const Nv2aSurface *s)
         rt_download(r);
         rt_free(r);
     }
-    r->tex = rt_new_tex(w, h, s->bytes_per_pixel);
+    r->sx = r->sy = 1;
+    if (aa_1x() && !swz) {
+        if (s->aa_sx > 1 && w % s->aa_sx == 0) r->sx = s->aa_sx;
+        if (s->aa_sy > 1 && h % s->aa_sy == 0) r->sy = s->aa_sy;
+    }
+    r->tw = w / r->sx;
+    r->th = h / r->sy;
+    r->tex = rt_new_tex(r->tw, r->th, s->bytes_per_pixel);
     if (!r->tex)
         return NULL;
     r->va = s->color_va;
@@ -2094,8 +2171,11 @@ static Rt *rt_get(const Nv2aSurface *s)
     r->swz = swz;
     r->fresh = 1;
     r->frame = s_frame - 1;     /* not current this frame */
-    glog("[GPUBE] surface %08X..%08X %ux%u %ubpp%s\n", r->va,
+    glog("[GPUBE] surface %08X..%08X %ux%u %ubpp%s", r->va,
             r->va + rt_bytes(r), r->w, r->h, r->bpp * 8, swz ? " swizzled" : "");
+    if (r->tw != r->w || r->th != r->h)
+        glog(", drawn at %ux%u", r->tw, r->th);
+    glog("\n");
     return r;
 }
 
@@ -2142,7 +2222,7 @@ static int bind(const Nv2aSurface *s, const Nv2aRenderState *rs)
     if (!r)
         return 0;
     if (rs && rs->zeta_va)
-        d = ds_get(rs->zeta_va, r->w, r->h);
+        d = ds_get(rs->zeta_va, r->tw, r->th);
     if (r != s_cur_rt) {
         if (s_cur_rt && !resident_on())
             rt_queue(s_cur_rt);
@@ -2182,7 +2262,7 @@ static int bind(const Nv2aSurface *s, const Nv2aRenderState *rs)
         glClearBufferfi(GL_DEPTH_STENCIL, 0, 1.0f, 0);
         d->fresh = 0;
     }
-    glViewport(0, 0, (GLsizei)r->w, (GLsizei)r->h);
+    glViewport(0, 0, (GLsizei)r->tw, (GLsizei)r->th);
     return 1;
 }
 
@@ -2633,6 +2713,8 @@ static int rt_samples_as(Rt *r, const Nv2aTexture *t)
 static int rt_reads_relaid(Rt *r, const Nv2aTexture *t)
 {
     int tswz = d3d8_format_is_swizzled(t->color);
+    if (r->tw != r->w || r->th != r->h)
+        return 0;
     if (t->cube || t->offset != r->va || t->width != r->w || t->height != r->h
             || tswz == r->swz || tex_levels(t) > 1)
         return 0;
@@ -2967,8 +3049,9 @@ static void raster_state(const Nv2aRenderState *rs)
 static void raster_clip(const Nv2aRenderState *rs)
 {
     static int on = -1;
-    int32_t w = s_cur_rt ? (int32_t)s_cur_rt->w : 16384;
-    int32_t h = s_cur_rt ? (int32_t)s_cur_rt->h : 16384;
+    int32_t w = s_cur_rt ? (int32_t)s_cur_rt->tw : 16384;
+    int32_t h = s_cur_rt ? (int32_t)s_cur_rt->th : 16384;
+    int32_t sx = s_cur_rt ? (int32_t)s_cur_rt->sx : 1, sy = s_cur_rt ? (int32_t)s_cur_rt->sy : 1;
     int32_t x0 = 0, y0 = 0, x1 = w, y1 = h;
 
     if (on < 0) {
@@ -2976,10 +3059,10 @@ static void raster_clip(const Nv2aRenderState *rs)
         on = !(e && e[0] == '0');
     }
     if (on && rs && rs->window_clip) {
-        x0 = (int32_t)rs->window_x0;
-        y0 = (int32_t)rs->window_y0;
-        x1 = (int32_t)rs->window_x1;
-        y1 = (int32_t)rs->window_y1;
+        x0 = (int32_t)rs->window_x0 / sx;
+        y0 = (int32_t)rs->window_y0 / sy;
+        x1 = ((int32_t)rs->window_x1 + sx - 1) / sx;
+        y1 = ((int32_t)rs->window_y1 + sy - 1) / sy;
         if (x1 > w) x1 = w;
         if (y1 > h) y1 = h;
     }
@@ -3715,7 +3798,7 @@ static void rc_check(RcProg *e, int wbuf, const Consts *k, const FullConsts *f)
          checks, bad, bad8);
     fbo_attach(s_cur_rt ? s_cur_rt->tex : 0, s_cur_ds ? s_cur_ds->rb : 0);
     if (s_cur_rt)
-        glViewport(0, 0, (GLsizei)s_cur_rt->w, (GLsizei)s_cur_rt->h);
+        glViewport(0, 0, (GLsizei)s_cur_rt->tw, (GLsizei)s_cur_rt->th);
 }
 
 /* UP: a vertex program's constants (draw_program). */
