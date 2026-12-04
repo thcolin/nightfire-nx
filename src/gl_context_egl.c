@@ -28,6 +28,7 @@
 static EGLDisplay s_dpy = EGL_NO_DISPLAY;
 static EGLContext s_ctx = EGL_NO_CONTEXT;
 static EGLSurface s_surf = EGL_NO_SURFACE;
+static EGLConfig  s_cfg;
 
 static int egl_fail(const char *what)
 {
@@ -71,6 +72,7 @@ int nf_gl_init(void)
         s_surf = eglCreateWindowSurface(s_dpy, cfg, (EGLNativeWindowType)win, NULL);
         if (s_surf == EGL_NO_SURFACE)
             return egl_fail("eglCreateWindowSurface");
+        s_cfg = cfg;
         s_ctx = eglCreateContext(s_dpy, cfg, EGL_NO_CONTEXT, ctx_attr);
         if (s_ctx == EGL_NO_CONTEXT)
             return egl_fail("eglCreateContext (GL 4.1 core)");
@@ -85,6 +87,30 @@ int nf_gl_init(void)
     }
     if (!eglMakeCurrent(s_dpy, s_surf, s_surf, s_ctx))
         return egl_fail("eglMakeCurrent");
+    return 1;
+}
+
+/* The compile thread's context: shares the first one's objects, current
+ * with no surface (EGL_KHR_surfaceless_context). RECOMP_GPUBE_ASYNC_COMPILE=0
+ * in the back end does without it. */
+int nf_gl_worker(void)
+{
+    static const EGLint ctx_attr[] = {
+        EGL_CONTEXT_OPENGL_PROFILE_MASK_KHR, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_KHR,
+        EGL_CONTEXT_MAJOR_VERSION_KHR, 4,
+        EGL_CONTEXT_MINOR_VERSION_KHR, 1,
+        EGL_NONE
+    };
+    EGLContext c;
+
+    if (s_ctx == EGL_NO_CONTEXT || !eglBindAPI(EGL_OPENGL_API))
+        return 0;
+    c = eglCreateContext(s_dpy, s_cfg, s_ctx, ctx_attr);
+    if (c == EGL_NO_CONTEXT)
+        return egl_fail("eglCreateContext (compile thread)");
+    if (!eglMakeCurrent(s_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, c))
+        return egl_fail("eglMakeCurrent (compile thread, no surface)");
+    fprintf(stderr, "[GPUBE] EGL compile context, sharing the first\n");
     return 1;
 }
 

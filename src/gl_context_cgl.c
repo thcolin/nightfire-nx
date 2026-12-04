@@ -15,7 +15,7 @@
 
 #include "nightfire.h"
 
-static CGLContextObj s_ctx;
+static CGLContextObj s_ctx, s_worker;
 
 int nf_gl_init(void)
 {
@@ -33,6 +33,8 @@ int nf_gl_init(void)
             return 0;
         }
         e = CGLCreateContext(pf, NULL, &s_ctx);
+        if (e == kCGLNoError)
+            CGLCreateContext(pf, s_ctx, &s_worker);    /* nf_gl_worker's */
         CGLDestroyPixelFormat(pf);
         if (e != kCGLNoError) {
             fprintf(stderr, "[GPUBE] no GL context: %s\n", CGLErrorString(e));
@@ -41,6 +43,11 @@ int nf_gl_init(void)
         }
     }
     return CGLSetCurrentContext(s_ctx) == kCGLNoError;
+}
+
+int nf_gl_worker(void)
+{
+    return s_worker && CGLSetCurrentContext(s_worker) == kCGLNoError;
 }
 
 /* Offscreen: the SDL window shows guest memory. */

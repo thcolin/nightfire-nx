@@ -30,6 +30,11 @@ void *nf_gl_proc(const char *name);
 int nf_gl_window(int *w, int *h);
 void nf_gl_swap(void);
 
+/* A second context sharing nf_gl_init's objects, current on the calling
+ * thread (the back end's compile thread); 0 when the platform has none.
+ * Called once, after nf_gl_init. */
+int nf_gl_worker(void);
+
 /* A folder for files kept from run to run (the GL program cache):
  * cache/ beside the executable. */
 const char *nf_cache_dir(void);
