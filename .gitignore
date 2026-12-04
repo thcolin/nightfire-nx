@@ -3,3 +3,10 @@ game/
 *.xiso
 *.7z
 build/
+gen/
+build-*/
+work/
+.venv/
+switch_sd/
+dist/
+__pycache__/
