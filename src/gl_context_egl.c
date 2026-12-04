@@ -119,10 +119,24 @@ void *nf_gl_proc(const char *name)
     return (void *)eglGetProcAddress(name);
 }
 
+/* The window, once per flip: also where the applet's messages are taken in.
+ * With the back end drawing on the default window there is no SDL event
+ * loop (main.c, RECOMP_FB_WINDOW=0), and nothing else pumps them: the
+ * application never heard that it had left the foreground and went on
+ * presenting to a display it no longer had -- libnx binder NoInit, an
+ * Atmosphere fatal 2349-0008 when HOME was pressed (2026-12-04). Out of
+ * focus nothing is presented; an exit request ends the process. */
 int nf_gl_window(int *w, int *h)
 {
     EGLint ew = 0, eh = 0;
     if (s_surf == EGL_NO_SURFACE)
+        return 0;
+    if (!appletMainLoop()) {
+        fprintf(stderr, "[GPUBE] the system asks the application to exit\n");
+        fflush(stderr);
+        exit(0);
+    }
+    if (appletGetFocusState() != AppletFocusState_InFocus)
         return 0;
     eglQuerySurface(s_dpy, s_surf, EGL_WIDTH, &ew);
     eglQuerySurface(s_dpy, s_surf, EGL_HEIGHT, &eh);

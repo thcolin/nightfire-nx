@@ -78,3 +78,8 @@ NF_CLOCK_FORCE=1
 # console; cached, the next start reads it back).
 MESA_SHADER_CACHE_DIR=/switch/nightfire/cache
 MESA_GLSL_CACHE_DISABLE=false
+# GL back end, defaults in brackets: RECOMP_GPUBE_AA=1|2 [1: AA surfaces at
+# 1x], RECOMP_GPUBE_REFLECT=full|half|alt [full], RECOMP_GPUBE_RESIDENT [1],
+# RECOMP_GPUBE_WRITEBACK [0], RECOMP_GPUBE_RC_SPECIAL [1: pixel shaders per
+# combiner setup], RECOMP_GPUBE_ASYNC_COMPILE [0: 1 drew white here],
+# RECOMP_GPUBE_TIMING=1|2 (per-second frame and pass times in the log).
