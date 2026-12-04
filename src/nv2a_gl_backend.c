@@ -260,7 +260,8 @@ static void gl_check(const char *where)
 /* RECOMP_GPUBE_TIMING=1: once a second, where the frames of that second
  * went (tm_report). Counted always, cheap; logged only when asked. */
 typedef struct {
-    uint32_t frames, draws, clears, switches, syncs, forced, snapshots, dropped, vtx;
+    uint32_t frames, draws, clears, switches, syncs, forced, snapshots, dropped, vtx, skipped;
+    uint32_t aliased;
     uint32_t reads, uploads, decodes;
     uint64_t read_bytes;
     double   read_ms, upload_ms, decode_ms, present_ms, swap_ms, in_ms, gpu_ms;
@@ -344,14 +345,16 @@ static void tm_report(void)
     td_collect(1, t->frames);
     glog("[GPUBE-TIME] %u frames in %.0f ms (%.1f ms/frame): back end %.1f ms/frame, of which "
          "waiting on GL %.1f (readback %.1f, swap %.1f); GPU %.1f ms/frame | per frame: "
-         "%.1f draws, %.1f clears, %.1f surface switches, %.1f syncs; readbacks %.1f "
+         "%.1f draws (%.1f left out, %.1f filters copied), %.1f clears, %.1f surface switches, "
+         "%.1f syncs; readbacks %.1f "
          "(%.0f KB, %.1f ms; %.1f at once for a texture, %.1f for vertices, %.1f dropped for a "
          "CPU write), "
          "target copies %.1f, uploads %.1f (%.1f ms), texture decodes %.1f (%.1f ms), "
          "present %.1f ms\n",
          t->frames, wall, wall / f, t->in_ms / f, (t->read_ms + t->swap_ms) / f,
          t->read_ms / f, t->swap_ms / f, t->gpu_frames ? t->gpu_ms / t->gpu_frames : 0.0,
-         (double)t->draws / f, (double)t->clears / f, (double)t->switches / f,
+         (double)t->draws / f, (double)t->skipped / f, (double)t->aliased / f,
+         (double)t->clears / f, (double)t->switches / f,
          (double)t->syncs / f, (double)t->reads / f, (double)t->read_bytes / 1024.0 / f,
          t->read_ms / f, (double)t->forced / f, (double)t->vtx / f, (double)t->dropped / f,
          (double)t->snapshots / f,
@@ -2143,7 +2146,19 @@ static void rt_complete_ex(Rt *r, int force)
             return;
         }
     }
-    if (r->swz)
+    if (r->swz && (r->sx != 1 || r->sy != 1)) {
+        /* drawn smaller (reflect_mode half): widened, then swizzled */
+        uint8_t *full = (uint8_t *)malloc((size_t)r->w * r->h * r->bpp);
+        uint32_t x, yy;
+        if (full) {
+            for (yy = 0; yy < r->h; yy++)
+                for (x = 0; x < r->w; x++)
+                    memcpy(full + ((size_t)yy * r->w + x) * r->bpp,
+                           p + ((size_t)(yy / r->sy) * r->tw + x / r->sx) * r->bpp, r->bpp);
+            rt_swz_copy(r, full, r->w * r->bpp, 1);
+            free(full);
+        }
+    } else if (r->swz)
         rt_swz_copy(r, (uint8_t *)p, row, 1);
     else if (r->sx == 1 && r->sy == 1)
         for (y = 0; y < r->h; y++)
@@ -2189,10 +2204,16 @@ static void rt_upload(Rt *r)
     r->gen++;
     if (r->swz) {
         uint8_t *lin = (uint8_t *)malloc((size_t)r->w * r->h * r->bpp);
+        uint32_t x, y;
         if (!lin)
             return;
         rt_swz_copy(r, lin, r->w * r->bpp, 0);
-        rt_upload_lin(r, lin, r->w);
+        if (r->sx != 1 || r->sy != 1)       /* drawn smaller: the first of each */
+            for (y = 0; y < r->th; y++)
+                for (x = 0; x < r->tw; x++)
+                    memmove(lin + ((size_t)y * r->tw + x) * r->bpp,
+                            lin + ((size_t)y * r->sy * r->w + x * r->sx) * r->bpp, r->bpp);
+        rt_upload_lin(r, lin, r->tw);
         free(lin);
         return;
     }
@@ -2225,6 +2246,40 @@ static void rt_free(Rt *r)
     free(r->rb);
     s_att_tex = ~0u;
     memset(r, 0, sizeof *r);
+}
+
+/* RECOMP_GPUBE_REFLECT=full|half|alt, for Nightfire's 256x256 32-bit
+ * reflection map (the 256x256 swizzled surface its cars and windows sample;
+ * a third of the GPU time in the driving missions): full draws it as the
+ * title does; half draws it at 128x128, scaled up where it is sampled; alt
+ * draws it every other frame, the frames between sampling the last one.
+ * half changes its layout (cleared linear, drawn swizzled) without moving
+ * its pixels, which holds because each frame clears it before drawing. */
+enum { REFLECT_FULL, REFLECT_HALF, REFLECT_ALT };
+
+static int reflect_mode(void)
+{
+    static int m = -1;
+    if (m < 0) {
+        const char *e = getenv("RECOMP_GPUBE_REFLECT");
+        m = !e ? REFLECT_FULL : !strcmp(e, "half") ? REFLECT_HALF
+          : !strcmp(e, "alt") ? REFLECT_ALT : REFLECT_FULL;
+        if (nv2a_backend_shadow())
+            m = REFLECT_FULL;
+        if (m != REFLECT_FULL)
+            glog("[GPUBE] reflection map: %s\n", m == REFLECT_HALF ? "drawn at 128x128"
+                                                                  : "drawn every other frame");
+    }
+    return m;
+}
+
+static int reflect_surface(const Nv2aSurface *s)
+{
+    if (s->bytes_per_pixel != 4)
+        return 0;
+    if (SURF_SWZ(s))
+        return SURF_SWZ_W(s) == 256 && SURF_SWZ_H(s) == 256;
+    return s->pitch == 256 * 4 && s->height == 256;
 }
 
 /* RECOMP_GPUBE_AA=1 (the default on the Switch; 2 elsewhere): a surface
@@ -2282,6 +2337,11 @@ static Rt *rt_get(const Nv2aSurface *s)
                 && r->w == w && r->h == h && r->swz != swz
                 && r->pitch == w * r->bpp && pitch == w * r->bpp) {
             if (r->tw != r->w || r->th != r->h) {
+                if (reflect_mode() == REFLECT_HALF && reflect_surface(s)) {
+                    r->swz = swz;           /* see reflect_mode */
+                    r->gen++;
+                    return r;
+                }
                 victim = r;
                 break;
             }
@@ -2303,6 +2363,8 @@ static Rt *rt_get(const Nv2aSurface *s)
         if (s->aa_sx > 1 && w % s->aa_sx == 0) r->sx = s->aa_sx;
         if (s->aa_sy > 1 && h % s->aa_sy == 0) r->sy = s->aa_sy;
     }
+    if (reflect_mode() == REFLECT_HALF && reflect_surface(s))
+        r->sx = r->sy = 2;
     r->tw = w / r->sx;
     r->th = h / r->sy;
     r->tex = rt_new_tex(r->tw, r->th, s->bytes_per_pixel);
@@ -3216,6 +3278,16 @@ static void raster_clip(const Nv2aRenderState *rs)
     raster_state(rs);
 }
 
+/* reflect_mode alt: the reflection map's clears and draws on odd frames
+ * are left out; it keeps the last frame's picture (and layout). */
+static int reflect_skip(const Nv2aSurface *s)
+{
+    if (reflect_mode() != REFLECT_ALT || !(s_frame & 1) || !reflect_surface(s))
+        return 0;
+    s_tm.skipped++;
+    return 1;
+}
+
 static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
                      uint32_t flags, uint32_t argb, uint32_t zstencil)
 {
@@ -3224,6 +3296,8 @@ static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
                         "zstencil %08X zeta %08X\n",
                 s_log_seq++, s->color_va, s->pitch, s->width, s->height,
                 SURF_SWZ(s) ? "swizzled" : "linear", flags, argb, zstencil, rs->zeta_va);
+    if (reflect_skip(s))
+        return;
     if (!device_up() || !bind(s, rs))
         return;
     s_tm.clears++;
@@ -3966,6 +4040,87 @@ static void td_draw(int quad)
     td_begin(n);
 }
 
+/* aa_1x: the title's filter from its anti-aliased back buffer to the
+ * 640x480 surface it shows, drawn at 1x, reads each pixel twice and
+ * blends them back into the same pixel. Recognised -- one full-surface
+ * draw (a quad or a triangle), no blending, alpha or stencil test, depth
+ * test off or always passing, every channel written, one combiner stage
+ * whose inputs read no texture but stage 0's, and that texture an anti-aliased surface drawn at
+ * the target's size and sampled as it is (rt_samples_as) -- it becomes a
+ * plain copy on the GPU: the same pixels, without the filter's arithmetic.
+ * RECOMP_GPUBE_RESOLVE=draw keeps the title's pass. */
+static int resolve_alias(const Nv2aBatch *b)
+{
+    static int on = -1;
+    const Nv2aRenderState *rs = b->state;
+    const Nv2aCombiner *rc = b->combiner;
+    const Nv2aTexture *t = &b->stage[0];
+    Rt *r = s_cur_rt;
+    uint32_t i;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_GPUBE_RESOLVE");
+        on = aa_1x() && !(e && !strcmp(e, "draw"));
+    }
+    if (!on || !r || r->sx != 1 || r->sy != 1 || r->swz || !rc || !(b->stage_valid & 1))
+        return 0;
+    if (rs->blend_enable || rs->alpha_test_enable || rs->stencil_enable
+            || (rs->depth_test_enable && rs->depth_func != 0x207)
+            || rs->color_mask != 0x01010101u)
+        return 0;
+    if (b->program ? (b->program->vertex_count > 4 || b->program->index_count > 6)
+                   : b->count > 6)
+        return 0;
+    if ((rc->control & 0xFF) > 1 || (rc->stage_program & 0x1F) != 1)
+        return 0;
+    {
+        /* Other stages may fetch (Nightfire's has a 16x16 one in stage 3)
+         * as long as no combiner input reads them (registers 9-11). */
+        uint32_t w[4] = { rc->color_icw[0], rc->alpha_icw[0], rc->final0, rc->final1 }, k, j;
+        for (k = 0; k < 4; k++)
+            for (j = 0; j < 4; j++) {
+                uint32_t reg = (w[k] >> (j * 8)) & 0xF;
+                if (k == 3 && j == 0)
+                    continue;           /* final1's low byte: flags, not an input */
+                if (reg >= 9 && reg <= 11)
+                    return 0;
+            }
+    }
+    for (i = 0; i < MAX_RT; i++) {
+        Rt *a = &s_rt[i];
+        if (a == r || !a->tex || a->va != t->offset || (a->sx == 1 && a->sy == 1)
+                || a->tw != r->tw || a->th != r->th || a->bpp != r->bpp
+                || !rt_samples_as(a, t) || !relayout_gpu_ready())
+            continue;
+        {
+            static int shown;
+            if (!shown++)
+                glog("[GPUBE] the anti-aliasing filter %08X -> %08X is copied, not drawn\n",
+                     a->va, r->va);
+        }
+        use_prog(s_relay_prog);
+        glUniform4ui(s_relay_rp, r->tw, r->th, 0, 0);
+        glUniform1ui(s_relay_swz, 2u);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_BLEND);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_STENCIL_TEST);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        clip_dist(0);
+        tex_bind(0, GL_TEXTURE_2D, a->tex);
+        samp_bind(0, 0);
+        td_begin("anti-aliasing filter, as a copy");
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        td_end();
+        r->dirty = r->drawn = 1;
+        r->gen++;
+        s_tm.aliased++;
+        return 1;
+    }
+    return 0;
+}
+
 /* UP: a vertex program's constants (draw_program). */
 typedef struct {
     float c[NV2A_VSH_CONSTANTS][4];
@@ -4389,6 +4544,8 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
 
     if (!pb->index_count || !device_up() || !bind(s, rs))
         return;
+    if (resolve_alias(b))
+        return;
     if (!(p = prog_get(pb)))
         return;
 
@@ -4451,6 +4608,8 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     uint32_t bytes = b->count * (uint32_t)sizeof(Nv2aVertex), off = 0;
 
     s_tm.draws++;
+    if (reflect_skip(s))
+        return;
     if (b->program) {
         draw_program(s, b);
         return;
@@ -4461,7 +4620,8 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         log_draw(b->full ? "combiner" : b->texture ? "textured" : "untextured", s, b);
     if (b->full && !safe(SAFE_RC)) {
         s_path[2]++;
-        draw_full(b);
+        if (!resolve_alias(b))
+            draw_full(b);
         return;
     }
     if (safe(SAFE_BGRA)) {
@@ -4687,9 +4847,48 @@ static void shadow_report(void)
     memset(s_path, 0, sizeof s_path);
 }
 
+/* RECOMP_GPUBE_SHOT=<frame>,<frame>,...: at those flips, every surface
+ * drawn in the frame, from the GPU as it was drawn (row-major, at the drawn
+ * size), to shot_f<frame>_<address>.bmp in the working folder. For
+ * comparing runs frame for frame: guest memory may be behind or never
+ * written (resident_on, writeback_on). */
+static void shot_frame(void)
+{
+    const char *e = getenv("RECOMP_GPUBE_SHOT"), *q;
+    uint32_t i;
+    if (!e)
+        return;
+    for (q = e; *q; ) {
+        char *end;
+        unsigned long f = strtoul(q, &end, 10);
+        if (end == q)
+            break;
+        if (f == s_frame)
+            break;
+        q = *end ? end + 1 : end;
+        if (!*q)
+            return;
+    }
+    if (!*q)
+        return;
+    for (i = 0; i < MAX_RT; i++) {
+        Rt *r = &s_rt[i];
+        uint8_t *px;
+        char path[64];
+        if (!r->tex || r->frame != s_frame || !(px = (uint8_t *)malloc((size_t)r->tw * r->th * r->bpp)))
+            continue;
+        rt_read(r, px);
+        snprintf(path, sizeof path, "shot_f%05u_%08X.bmp", s_frame, r->va);
+        cmp_write_bmp(path, r->tw, r->th, px, r->tw * r->bpp, r->bpp, NULL, 0);
+        free(px);
+    }
+}
+
 static void be_flip(void)
 {
     uint32_t i;
+
+    shot_frame();
 
     if (!s_ready)
         return;
