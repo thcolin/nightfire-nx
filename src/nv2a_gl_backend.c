@@ -35,7 +35,10 @@
  * platform but macOS -- whose OpenGL.framework exports the 4.1 core profile --
  * nf_gl_proc() loads every entry point. If either fails, or a shader does not
  * build, the back end unregisters itself and the CPU rasteriser draws from the
- * next batch on.
+ * next batch on. Where the platform gives the context a window (the Switch,
+ * nf_gl_window), the back end also shows each flipped frame there itself,
+ * with the overlay (be_present); on macOS the SDL window shows guest memory.
+ * Linked programs are kept on disk between runs (build, the program cache).
  *
  * Left out of the D3D11 file, which drew for a Windows window:
  *   - RECOMP_GPUBE_SCALE / _SIZE / _SCALE_X and RECOMP_GPUBE_NO_AA (drawing
@@ -48,8 +51,9 @@
  *   - RECOMP_GPUBE_ANISO, also the enhanced game's, and an extension in 4.1.
  *   - RECOMP_GPUBE_VSH_CHECK, which ran the vertex programs in a compute
  *     shader to compare them with the CPU interpreter.
- *   - The shader_cache\ folder of compiled programs: GL 4.1 has no portable
- *     binary format (macOS offers none); Mesa keeps its own shader cache.
+ *   - The shader_cache\ folder of compiled HLSL: here the driver's own
+ *     program binaries are kept instead, where it offers a format (Mesa
+ *     does, macOS does not).
  *   - Blend constants: D3D could only offer the constant colour for both
  *     GL_CONSTANT_COLOR and GL_CONSTANT_ALPHA; GL takes the title's factor as
  *     it is.
@@ -175,6 +179,10 @@ extern ptrdiff_t g_xbox_mem_offset;
     X(glUniform1i, PFNGLUNIFORM1IPROC) \
     X(glUniform1ui, PFNGLUNIFORM1UIPROC) \
     X(glUniform4ui, PFNGLUNIFORM4UIPROC) \
+    X(glUniform4f, PFNGLUNIFORM4FPROC) \
+    X(glProgramParameteri, PFNGLPROGRAMPARAMETERIPROC) \
+    X(glProgramBinary, PFNGLPROGRAMBINARYPROC) \
+    X(glGetProgramBinary, PFNGLGETPROGRAMBINARYPROC) \
     X(glDrawArrays, PFNGLDRAWARRAYSPROC) \
     X(glDrawElements, PFNGLDRAWELEMENTSPROC)
 
@@ -292,7 +300,6 @@ static uint32_t safe(uint32_t what)
 
 static GLuint s_p_tex, s_p_col;
 static GLuint s_p_tex_w, s_p_col_w, s_p_full_w;   /* W-buffer variants */
-static GLuint s_fs_full, s_fs_full_w, s_fs_full_wv;  /* ... the last from the perspective w (draw_program) */
 static GLuint s_p_full;
 static GLuint s_vao, s_fbo, s_rfbo;
 static GLint  s_ub_align = 256;
@@ -581,12 +588,32 @@ typedef struct {
     float    tsc[4][4];
 } FullConsts;
 
-/* One shader from its pieces; 0 (logged) if it does not compile. */
+/* One shader from its pieces; 0 (logged) if it does not compile. The last
+ * few compiled are kept, by their text: the full pixel shader goes with every
+ * vertex program, and compiling a shader took over 4 s on the Switch. */
+static uint64_t fnv64(const void *p, size_t n, uint64_t h);
+
+static uint64_t parts_hash(const char *const *parts, int n, uint64_t h)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        h = fnv64(parts[i], strlen(parts[i]) + 1, h);
+    return h;
+}
+
 static GLuint shader(GLenum type, const char *const *parts, int n, const char *what)
 {
-    GLuint s = glCreateShader(type);
+    static struct { uint64_t key; GLuint s; } kept[16];
+    static int next;
+    uint64_t key = parts_hash(parts, n, 1469598103934665603ull ^ type);
+    GLuint s;
     GLint ok = 0;
+    int i;
 
+    for (i = 0; i < 16; i++)
+        if (kept[i].s && kept[i].key == key)
+            return kept[i].s;
+    s = glCreateShader(type);
     glShaderSource(s, n, parts, NULL);
     glCompileShader(s);
     glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
@@ -599,33 +626,23 @@ static GLuint shader(GLenum type, const char *const *parts, int n, const char *w
         glDeleteShader(s);
         return 0;
     }
+    if (kept[next].s)
+        glDeleteShader(kept[next].s);   /* freed once no program holds it */
+    kept[next].key = key;
+    kept[next].s = s;
+    next = (next + 1) % 16;
     return s;
 }
 
-/* Link vs and fs, then point the uniform blocks and samplers at their
- * bindings and units: UC 0, UF 1, UP 2; t0 and tx2[] units 0-3, txc[] 4-7. */
-static GLuint link(GLuint vs, GLuint fs, const char *what)
+/* Point a linked program's uniform blocks and samplers at their bindings and
+ * units: UC 0, UF 1, UP 2; t0 and tx2[] units 0-3, txc[] 4-7. A program
+ * read from its binary needs it again: the binary keeps neither. */
+static void slots(GLuint p)
 {
-    GLuint p, i;
-    GLint ok = 0, loc;
+    GLuint i;
+    GLint loc;
     char n[16];
 
-    if (!vs || !fs)
-        return 0;
-    p = glCreateProgram();
-    glAttachShader(p, vs);
-    glAttachShader(p, fs);
-    glLinkProgram(p);
-    glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        static int shown;
-        char log[2048];
-        glGetProgramInfoLog(p, sizeof log, NULL, log);
-        if (shown++ < 8)
-            glog("[GPUBE] link %s: %s\n", what, log);
-        glDeleteProgram(p);
-        return 0;
-    }
     if ((i = glGetUniformBlockIndex(p, "UC")) != GL_INVALID_INDEX) glUniformBlockBinding(p, i, UB_C);
     if ((i = glGetUniformBlockIndex(p, "UF")) != GL_INVALID_INDEX) glUniformBlockBinding(p, i, UB_F);
     if ((i = glGetUniformBlockIndex(p, "UP")) != GL_INVALID_INDEX) glUniformBlockBinding(p, i, UB_P);
@@ -638,17 +655,172 @@ static GLuint link(GLuint vs, GLuint fs, const char *what)
         snprintf(n, sizeof n, "txc[%u]", i);
         if ((loc = glGetUniformLocation(p, n)) >= 0) glUniform1i(loc, (GLint)(4 + i));
     }
+}
+
+/* The program cache: each linked program's binary (glGetProgramBinary), one
+ * file per program in nf_cache_dir(), named by a hash of its two shaders'
+ * text and of the GL renderer and version strings -- a new driver or a
+ * changed shader is a new name, and the old file is never read again. A
+ * program compiled and linked in over 4 s on the Switch, one per vertex
+ * program the title uses. Off where the driver offers no binary format
+ * (macOS), or with RECOMP_GPUBE_PROGRAM_CACHE=0. */
+#define PB_MAGIC 0x4250464Eu    /* "NFPB" */
+static int      s_pb_on = -1;
+static uint64_t s_pb_gl;        /* hash of GL_RENDERER and GL_VERSION */
+static uint32_t s_pb_hits, s_pb_misses;
+
+static int pb_on(void)
+{
+    if (s_pb_on < 0) {
+        const char *e = getenv("RECOMP_GPUBE_PROGRAM_CACHE");
+        GLint formats = 0;
+        glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &formats);
+        s_pb_on = !(e && e[0] == '0') && formats > 0;
+        if (s_pb_on) {
+            const char *r = (const char *)glGetString(GL_RENDERER);
+            const char *v = (const char *)glGetString(GL_VERSION);
+            s_pb_gl = fnv64(r ? r : "", r ? strlen(r) : 0, 1469598103934665603ull);
+            s_pb_gl = fnv64(v ? v : "", v ? strlen(v) : 0, s_pb_gl);
+            mkdir(nf_cache_dir(), 0755);
+        }
+        glog("[GPUBE] program cache %s%s\n", s_pb_on ? "in " : "off",
+             s_pb_on ? nf_cache_dir() : formats > 0 ? "" : " (no binary format)");
+    }
+    return s_pb_on;
+}
+
+static void pb_path(char *path, size_t cap, uint64_t key)
+{
+    snprintf(path, cap, "%s/prog_%016llx.bin", nf_cache_dir(), (unsigned long long)key);
+}
+
+static GLuint pb_load(uint64_t key)
+{
+    char path[512];
+    uint32_t hdr[6];
+    uint64_t k;
+    GLuint p = 0;
+    GLint ok = 0;
+    void *bin;
+    FILE *f;
+
+    pb_path(path, sizeof path, key);
+    if (!(f = fopen(path, "rb")))
+        return 0;
+    if (fread(hdr, sizeof hdr, 1, f) == 1 && hdr[0] == PB_MAGIC && hdr[5] < (64u << 20)
+            && (memcpy(&k, &hdr[2], 8), k == key) && (bin = malloc(hdr[5])) != NULL) {
+        if (fread(bin, 1, hdr[5], f) == hdr[5]) {
+            p = glCreateProgram();
+            glProgramBinary(p, hdr[4], bin, (GLsizei)hdr[5]);
+            glGetProgramiv(p, GL_LINK_STATUS, &ok);
+            if (!ok) {                  /* refused: compiled again, and replaced */
+                glDeleteProgram(p);
+                p = 0;
+            }
+        }
+        free(bin);
+    }
+    fclose(f);
     return p;
 }
 
-/* The full pixel shader, WBUF 0, 1 or 2. */
-static GLuint full_fs(int wbuf)
+static void pb_save(uint64_t key, GLuint p)
 {
-    char def[32];
-    const char *p[7] = { s_glsl_head, def, NULL, s_glsl_c, s_glsl_atest, s_glsl_f, s_glsl_full_fs };
-    snprintf(def, sizeof def, "#define WBUF %d\n", wbuf);
-    p[2] = cq_define();
-    return shader(GL_FRAGMENT_SHADER, p, 7, "full pixel");
+    char path[512], tmp[520];
+    uint32_t hdr[6];
+    GLint len = 0;
+    GLenum fmt = 0;
+    void *bin;
+    FILE *f;
+    int ok;
+
+    glGetProgramiv(p, GL_PROGRAM_BINARY_LENGTH, &len);
+    if (len <= 0 || !(bin = malloc((size_t)len)))
+        return;
+    glGetProgramBinary(p, len, &len, &fmt, bin);
+    pb_path(path, sizeof path, key);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    hdr[0] = PB_MAGIC;
+    hdr[1] = 1;
+    memcpy(&hdr[2], &key, 8);
+    hdr[4] = fmt;
+    hdr[5] = (uint32_t)len;
+    if ((f = fopen(tmp, "wb")) != NULL) {
+        ok = fwrite(hdr, sizeof hdr, 1, f) == 1 && fwrite(bin, 1, (size_t)len, f) == (size_t)len;
+        ok = (fclose(f) == 0) && ok;
+        if (!ok || rename(tmp, path) != 0)
+            remove(tmp);
+    }
+    free(bin);
+}
+
+/* A program from the text of its vertex and pixel shaders: from the program
+ * cache, else compiled, linked and added to it. 0 (logged) if it does not
+ * build. */
+static double texstat_now_ms(void);
+
+static GLuint build(const char *const *vs, int nv, const char *const *fs, int nf,
+                    const char *what)
+{
+    static int shown;
+    uint64_t key = 0;
+    double t0 = texstat_now_ms();
+    GLuint v, f, p;
+    GLint ok = 0;
+
+    if (pb_on()) {
+        key = parts_hash(fs, nf, parts_hash(vs, nv, s_pb_gl)) | 1;
+        if ((p = pb_load(key)) != 0) {
+            s_pb_hits++;
+            if (shown++ < 200)
+                glog("[GPUBE] program %s %016llX from the cache (%.0f ms; %u hits, %u misses)\n",
+                     what, (unsigned long long)key, texstat_now_ms() - t0, s_pb_hits, s_pb_misses);
+            slots(p);
+            return p;
+        }
+    }
+    v = shader(GL_VERTEX_SHADER, vs, nv, what);
+    f = shader(GL_FRAGMENT_SHADER, fs, nf, what);
+    if (!v || !f)
+        return 0;
+    p = glCreateProgram();
+    if (key)
+        glProgramParameteri(p, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        static int failed;
+        char log[2048];
+        glGetProgramInfoLog(p, sizeof log, NULL, log);
+        if (failed++ < 8)
+            glog("[GPUBE] link %s: %s\n", what, log);
+        glDeleteProgram(p);
+        return 0;
+    }
+    if (key) {
+        s_pb_misses++;
+        pb_save(key, p);
+    }
+    if (shown++ < 200)
+        glog("[GPUBE] program %s compiled in %.0f ms%s\n", what, texstat_now_ms() - t0,
+             key ? ", added to the cache" : "");
+    slots(p);
+    return p;
+}
+
+/* The full pixel shader's text, WBUF 0, 1 or 2: 7 parts. */
+static const char *const *full_fs(int wbuf)
+{
+    static const char *const def[3] = { "#define WBUF 0\n", "#define WBUF 1\n",
+                                        "#define WBUF 2\n" };
+    static const char *p[3][7];
+    const char *q[7] = { s_glsl_head, def[wbuf], NULL, s_glsl_c, s_glsl_atest, s_glsl_f,
+                         s_glsl_full_fs };
+    q[2] = cq_define();
+    memcpy(p[wbuf], q, sizeof q);
+    return p[wbuf];
 }
 
 static void be_fail(const char *why);
@@ -660,7 +832,6 @@ static int device_up(void)
                                             "#define TEX 1\n#define WBUF 1\n",
                                             "#define TEX 0\n#define WBUF 1\n" };
     GLuint *simple[4] = { &s_p_tex, &s_p_col, &s_p_tex_w, &s_p_col_w };
-    GLuint vs, fvs;
     GLint major = 0;
     int j;
 
@@ -685,27 +856,16 @@ static int device_up(void)
         return 0;
     }
 
-    {
-        const char *p[3] = { s_glsl_head, s_glsl_c, s_glsl_vs };
-        vs = shader(GL_VERTEX_SHADER, p, 3, "vs");
-    }
     for (j = 0; j < 4; j++) {
-        const char *p[5] = { s_glsl_head, tex_def[j], s_glsl_c, s_glsl_atest, s_glsl_fs };
-        GLuint fs = shader(GL_FRAGMENT_SHADER, p, 5, "pixel");
-        *simple[j] = link(vs, fs, "simple");
-        if (fs) glDeleteShader(fs);
+        const char *v[3] = { s_glsl_head, s_glsl_c, s_glsl_vs };
+        const char *f[5] = { s_glsl_head, tex_def[j], s_glsl_c, s_glsl_atest, s_glsl_fs };
+        *simple[j] = build(v, 3, f, 5, "simple");
     }
     {
-        const char *p[4] = { s_glsl_head, cq_define(), s_glsl_c, s_glsl_full_vs };
-        fvs = shader(GL_VERTEX_SHADER, p, 4, "full vs");
+        const char *v[4] = { s_glsl_head, cq_define(), s_glsl_c, s_glsl_full_vs };
+        s_p_full = build(v, 4, full_fs(0), 7, "full");
+        s_p_full_w = build(v, 4, full_fs(1), 7, "full W-buffer");
     }
-    s_fs_full = full_fs(0);
-    s_fs_full_w = full_fs(1);
-    s_fs_full_wv = full_fs(2);
-    s_p_full = link(fvs, s_fs_full, "full");
-    s_p_full_w = link(fvs, s_fs_full_w, "full W-buffer");
-    if (vs) glDeleteShader(vs);
-    if (fvs) glDeleteShader(fvs);
 
     glGenVertexArrays(1, &s_vao);
     glBindVertexArray(s_vao);
@@ -1086,11 +1246,7 @@ static int relayout_gpu_ready(void)
     {
         const char *pv[2] = { s_glsl_head, s_relayout_vs };
         const char *pf[2] = { s_glsl_head, s_relayout_fs };
-        GLuint vs = shader(GL_VERTEX_SHADER, pv, 2, "relayout vs");
-        GLuint fs = shader(GL_FRAGMENT_SHADER, pf, 2, "relayout");
-        s_relay_prog = link(vs, fs, "relayout");
-        if (vs) glDeleteShader(vs);
-        if (fs) glDeleteShader(fs);
+        s_relay_prog = build(pv, 2, pf, 2, "relayout");
     }
     if (s_relay_prog) {
         s_relay_rp = glGetUniformLocation(s_relay_prog, "rp");
@@ -2532,7 +2688,6 @@ typedef struct {
 
 typedef struct {
     uint64_t key;
-    GLuint vs;
     GLuint prog[2];             /* with the full pixel shader; [1] the W-buffer one */
     GLsizei stride;
     int failed;
@@ -2801,6 +2956,16 @@ static uint64_t fnv64(const void *p, size_t n, uint64_t h)
     return h;
 }
 
+/* The program's vertex shader with the full pixel shader, w 1 the
+ * W-buffer one (from w itself). */
+static GLuint prog_build(const Nv2aProgramBatch *pb, int w)
+{
+    const char *src = s_vsrc;
+    if (!prog_glsl(pb, s_vsrc, sizeof s_vsrc))
+        return 0;
+    return build(&src, 1, full_fs(w ? 2 : 0), 7, w ? "vertex program W" : "vertex program");
+}
+
 /* The shader for this batch's program and inputs. NULL if it cannot be built
  * (logged once per program). */
 static Prog *prog_get(const Nv2aProgramBatch *pb)
@@ -2810,7 +2975,6 @@ static Prog *prog_get(const Nv2aProgramBatch *pb)
     static unsigned shown;
     uint64_t key;
     uint32_t i, slot, n = 0;
-    size_t len;
     Prog *p;
 
     if (last && pb->length == last_len && pb->input_mask == last_mask
@@ -2829,15 +2993,9 @@ static Prog *prog_get(const Nv2aProgramBatch *pb)
     if (!p->key) {
         double t0 = texstat_now_ms(), ms;
         p->key = key;
-        len = prog_glsl(pb, s_vsrc, sizeof s_vsrc);
-        if (len) {
-            const char *src = s_vsrc;
-            p->vs = shader(GL_VERTEX_SHADER, &src, 1, "vertex program");
-        }
-        /* The non-W-buffer pairing is the common one; link it now, so a
+        /* The non-W-buffer pairing is the common one; built now, so a
          * failure shows here, and the other when a draw needs it. */
-        if (p->vs)
-            p->prog[0] = link(p->vs, s_fs_full, "vertex program");
+        p->prog[0] = prog_build(pb, 0);
         p->failed = !p->prog[0];
         for (i = 0; i < NV2A_VSH_INPUTS; i++)
             n += (pb->input_mask >> i) & 1;
@@ -2846,9 +3004,9 @@ static Prog *prog_get(const Nv2aProgramBatch *pb)
         if (shown++ < 64)
             glog("[GPUBE] vertex program %016llX: %u instructions, inputs %04X, %s\n",
                     (unsigned long long)key, pb->length, pb->input_mask,
-                    p->failed ? "FAILED" : "compiled");
+                    p->failed ? "FAILED" : "ready");
         if (ms > 50 && shown < 64)
-            glog("[GPUBE]   compile took %.0f ms\n", ms);
+            glog("[GPUBE]   took %.0f ms\n", ms);
     }
     if (p->failed)
         return NULL;
@@ -2874,12 +3032,9 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
         return;
     if (!(p = prog_get(pb)))
         return;
-    w = wbuf_on(rs) && s_fs_full_wv;
-    if (w && !p->prog[1]) {
-        p->prog[1] = link(p->vs, s_fs_full_wv, "vertex program W-buffer");
-        if (!p->prog[1])
-            w = 0;
-    }
+    w = wbuf_on(rs);
+    if (w && !p->prog[1] && !(p->prog[1] = prog_build(pb, 1)))
+        w = 0;
     vbytes = pb->vertex_count * (uint32_t)p->stride;
     if (vbytes && !ring_put(&s_vb, pb->inputs, vbytes, 16, &voff))
         return;
@@ -3236,6 +3391,218 @@ static void be_sync(void)
     }
 }
 
+/* ---- Showing the frame (Switch) ----------------------------------------
+ *
+ * Where the platform gives the context a window (nf_gl_window: the Switch's
+ * default NWindow), the surface the title flipped to is shown here, right
+ * after be_flip has written it to guest memory: drawn as one textured quad
+ * to the default framebuffer, 4:3 and as large as the window allows, black
+ * around it (not glBlitFramebuffer, which Switch Mesa misplaces), then the
+ * overlay (xboxrecomp video/overlay.c) over the 640x480 picture, then
+ * nf_gl_swap. A surface drawn this frame is shown from its texture; any
+ * other is read from guest memory -- what the CPU wrote, or nothing yet. A
+ * 2x-wide anti-aliased surface is filtered down by the quad. */
+void xbox_FramebufferWindowSetPresenter(void (*fn)(uint32_t fb_va, uint32_t pitch));
+void xbox_OverlayInput(unsigned edges);
+void xbox_OverlayRects(void (*rect)(void *u, int x, int y, int w, int h,
+                                    uint8_t r, uint8_t g, uint8_t b, uint8_t a),
+                       void *u, double fps);
+#ifdef __SWITCH__
+unsigned xbox_nx_menu_edges(void);      /* xboxrecomp input/xinput_nx.c */
+#endif
+
+static const char s_show_vs[] =
+    "uniform vec4 box;      /* x0, y0, x1, y1 in clip space */\n"
+    "out vec2 v_uv;\n"
+    "void main() {\n"
+    "    vec2 c = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));\n"
+    "    gl_Position = vec4(mix(box.xy, box.zw, c), 0.0, 1.0);\n"
+    "    v_uv = vec2(c.x, 1.0 - c.y);   /* surface row 0 at the top */\n"
+    "}\n";
+static const char s_show_fs[] =
+    "in vec2 v_uv;\n"
+    "uniform sampler2D t0;\n"
+    "layout(location = 0) out vec4 o_c;\n"
+    "void main() { o_c = vec4(texture(t0, v_uv).rgb, 1.0); }\n";
+/* The overlay: rectangles in the 640x480 picture, one batch. */
+static const char s_ovl_vs[] =
+    "uniform vec4 box;\n"
+    "layout(location = 0) in vec2 a_p; layout(location = 1) in vec4 a_c;\n"
+    "out vec4 v_c;\n"
+    "void main() {\n"
+    "    gl_Position = vec4(box.x + a_p.x / 640.0 * (box.z - box.x),\n"
+    "                       box.w - a_p.y / 480.0 * (box.w - box.y), 0.0, 1.0);\n"
+    "    v_c = a_c;\n"
+    "}\n";
+static const char s_ovl_fs[] =
+    "in vec4 v_c;\n"
+    "layout(location = 0) out vec4 o_c;\n"
+    "void main() { o_c = v_c; }\n";
+
+typedef struct { float x, y; uint8_t c[4]; } OvlV;
+
+static GLuint s_show_prog, s_ovl_prog, s_show_tex, s_show_samp;
+static GLint  s_show_box, s_ovl_box;
+static uint32_t s_show_w, s_show_h, s_show_bpp;
+static OvlV  *s_ovl;
+static uint32_t s_novl, s_ovl_cap;
+
+static void ovl_rect(void *u, int x, int y, int w, int h,
+                     uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+    static const float k[6][2] = { {0, 0}, {1, 0}, {0, 1}, {1, 0}, {1, 1}, {0, 1} };
+    uint32_t i;
+    (void)u;
+    if (s_novl + 6 > s_ovl_cap) {
+        uint32_t cap = s_ovl_cap ? s_ovl_cap * 2 : 6 * 512;
+        OvlV *n = (OvlV *)realloc(s_ovl, cap * sizeof *n);
+        if (!n)
+            return;
+        s_ovl = n;
+        s_ovl_cap = cap;
+    }
+    for (i = 0; i < 6; i++) {
+        OvlV *v = &s_ovl[s_novl++];
+        v->x = (float)x + k[i][0] * (float)w;
+        v->y = (float)y + k[i][1] * (float)h;
+        v->c[0] = r; v->c[1] = g; v->c[2] = b; v->c[3] = a;
+    }
+}
+
+/* The texture to show for the surface at fb_va: its own when drawn this
+ * frame, else guest memory uploaded (640 pixels a row at 2 or 4 bytes, or
+ * 1280 at 4: the driving image's anti-aliased surface). */
+static GLuint show_tex(uint32_t fb_va, uint32_t pitch)
+{
+    uint32_t i, bpp, w = 640, h = 480;
+
+    for (i = 0; i < MAX_RT; i++) {
+        Rt *r = &s_rt[i];
+        if (r->tex && r->va == fb_va && r->pitch == pitch && !r->swz && r->frame + 1 == s_frame)
+            return r->tex;
+    }
+    bpp = pitch % 640 ? 0 : pitch / 640;
+    if (bpp == 8) {
+        bpp = 4;
+        w = 1280;
+    }
+    if ((bpp != 2 && bpp != 4) || !guest_range_ok(fb_va, pitch * h))
+        return 0;
+    if (!s_show_tex)
+        glGenTextures(1, &s_show_tex);
+    tex_bind(UNIT_SCRATCH, GL_TEXTURE_2D, s_show_tex);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(pitch / bpp));
+    if (w != s_show_w || h != s_show_h || bpp != s_show_bpp) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        glTexImage2D(GL_TEXTURE_2D, 0, (GLint)rt_ifmt(bpp), (GLsizei)w, (GLsizei)h, 0,
+                     rt_fmt(bpp), rt_type(bpp), GUEST(fb_va));
+        s_show_w = w;
+        s_show_h = h;
+        s_show_bpp = bpp;
+    } else {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w, (GLsizei)h, rt_fmt(bpp),
+                        rt_type(bpp), GUEST(fb_va));
+    }
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    return s_show_tex;
+}
+
+static void be_present(uint32_t fb_va, uint32_t pitch)
+{
+    static double t_fps, fps;
+    static uint32_t flips;
+    float box[4], ax, ay;
+    int sw, sh;
+    GLuint tex;
+    double now;
+
+    if (!s_ready || !nf_gl_window(&sw, &sh))
+        return;
+    now = texstat_now_ms();
+    flips++;
+    if (!t_fps) {
+        t_fps = now;
+    } else if (now - t_fps >= 1000.0) {
+        fps = flips * 1000.0 / (now - t_fps);
+        flips = 0;
+        t_fps = now;
+    }
+#ifdef __SWITCH__
+    {
+        unsigned k = xbox_nx_menu_edges();
+        if (k)
+            xbox_OverlayInput(k);
+    }
+#endif
+    if (!s_show_prog) {
+        const char *v[2] = { s_glsl_head, s_show_vs }, *f[2] = { s_glsl_head, s_show_fs };
+        const char *ov[2] = { s_glsl_head, s_ovl_vs }, *of[2] = { s_glsl_head, s_ovl_fs };
+        s_show_prog = build(v, 2, f, 2, "present");
+        s_ovl_prog = build(ov, 2, of, 2, "overlay");
+        if (!s_show_prog || !s_ovl_prog) {
+            be_fail("present shaders did not build");
+            return;
+        }
+        s_show_box = glGetUniformLocation(s_show_prog, "box");
+        s_ovl_box = glGetUniformLocation(s_ovl_prog, "box");
+        glGenSamplers(1, &s_show_samp);
+        glSamplerParameteri(s_show_samp, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glSamplerParameteri(s_show_samp, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glSamplerParameteri(s_show_samp, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glSamplerParameteri(s_show_samp, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    tex = show_tex(fb_va, pitch);
+
+    /* 4:3, as large as fits, centred. */
+    ax = (float)sh * 4.0f / 3.0f <= (float)sw ? (float)sh * 4.0f / 3.0f / (float)sw : 1.0f;
+    ay = (float)sw * 3.0f / 4.0f < (float)sh ? (float)sw * 3.0f / 4.0f / (float)sh : 1.0f;
+    box[0] = -ax; box[1] = -ay; box[2] = ax; box[3] = ay;
+
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glViewport(0, 0, sw, sh);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glDisable(GL_BLEND);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    clip_dist(0);
+    {
+        static const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        glClearBufferfv(GL_COLOR, 0, black);
+    }
+    if (tex) {
+        attr_mask(0);
+        glUseProgram(s_show_prog);
+        glUniform4f(s_show_box, box[0], box[1], box[2], box[3]);
+        tex_bind(0, GL_TEXTURE_2D, tex);
+        samp_bind(0, s_show_samp);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    s_novl = 0;
+    xbox_OverlayRects(ovl_rect, NULL, fps);
+    if (s_novl) {
+        uint32_t off;
+        if (ring_put(&s_vb, s_ovl, s_novl * (uint32_t)sizeof(OvlV), 16, &off)) {
+            attr(0, 2, GL_FLOAT, GL_FALSE, sizeof(OvlV), off + offsetof(OvlV, x));
+            attr(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(OvlV), off + offsetof(OvlV, c));
+            attr_mask(0x3);
+            glUseProgram(s_ovl_prog);
+            glUniform4f(s_ovl_box, box[0], box[1], box[2], box[3]);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glBlendEquation(GL_FUNC_ADD);
+            glDrawArrays(GL_TRIANGLES, 0, (GLsizei)s_novl);
+            glDisable(GL_BLEND);
+        }
+    }
+    gl_check("present");
+    nf_gl_swap();
+    /* Back to the surfaces; the next bind sets target and viewport. */
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_fbo);
+    gl_check("swap");
+}
+
 /* Vertex programs run here unless RECOMP_GPU_VSH=0 (the executor asks). */
 static Nv2aBackend s_backend = { be_clear, be_draw, be_flip, be_sync,
                                  NV2A_BACKEND_CAP_PROGRAM };
@@ -3253,5 +3620,6 @@ void nightfire_gpu_backend_register(void)
     if (safe(SAFE_VSH))
         s_backend.caps &= ~NV2A_BACKEND_CAP_PROGRAM;
     nv2a_backend_register(&s_backend);
+    xbox_FramebufferWindowSetPresenter(be_present);
     glog("[GPUBE] GL back end registered\n");
 }
