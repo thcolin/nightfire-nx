@@ -13,3 +13,4 @@ __pycache__/
 game
 .venv
 runs/
+switch_sd_gl/
