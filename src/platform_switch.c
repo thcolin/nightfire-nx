@@ -539,6 +539,9 @@ static Handle s_threads[NX_MAX_THREADS];
  * routine), 0 for the main thread. */
 static uintptr_t s_entry[NX_MAX_THREADS];
 static volatile int s_next_load;
+/* SDL's audio device thread, the one that asks for TIME_CRITICAL below: it
+ * keeps running while the others are paused, so that SDL can close it. */
+static Handle s_audio_thread;
 static Thread s_prof_thread;            /* RECOMP_NX_PROFILE, below */
 static int s_prof_up;
 
@@ -645,33 +648,111 @@ int __real_SDL_SYS_SetThreadPriority(int prio);
 int __wrap_SDL_SYS_SetThreadPriority(int prio)
 {
     const char *e = getenv("RECOMP_NX_AUDIO_PRIO");
+    if (prio == 3)
+        s_audio_thread = threadGetCurHandle();
     if (prio == 3 /* SDL_THREAD_PRIORITY_TIME_CRITICAL */ && !(e && *e == '0')
             && R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2B)))
         return 0;
     return __real_SDL_SYS_SetThreadPriority(prio);
 }
 
-static void nx_exit(void)
+static u64 tick_ms(void)
+{
+    return armTicksToNs(armGetSystemTick()) / 1000000ull;
+}
+
+/* Every registered thread but this one and `keep`; the profiler first, which
+ * would let a thread it sampled run again. */
+static int pause_threads(Handle keep)
 {
     Handle self = threadGetCurHandle();
     int paused = 0;
 
-    clk_restore();
-    /* First the profiler, which would let a thread it sampled run again. */
     if (s_prof_up)
         svcSetThreadActivity(s_prof_thread.handle, ThreadActivity_Paused);
     for (int i = 0; i < NX_MAX_THREADS; i++) {
         Handle h = s_threads[i];
-        if (h && h != self
+        if (h && h != self && h != keep
                 && R_SUCCEEDED(svcSetThreadActivity(h, ThreadActivity_Paused)))
             paused++;
     }
+    return paused;
+}
+
+void xa2_shutdown(void);  /* xboxrecomp apu/apu_sdl2.c */
+
+static void teardown_body(void *arg)
+{
+    (void)arg;
+    if (s_audio_thread) {
+        xa2_shutdown();
+        fprintf(stderr, "[switch] torn down: SDL audio device and subsystem (audren)\n");
+    }
+    if (nf_gl_shutdown())
+        fprintf(stderr, "[switch] torn down: EGL display (nvdrv channels, nvmap)\n");
+}
+
+/* Before an in-process handoff: what the next image would otherwise find
+ * still open in the process. A paused thread may sit inside SDL or Mesa with
+ * one of their locks, so it runs on a thread of its own, given 2 s: past
+ * that it is paused like the others and the handoff goes on. hid, fs, the
+ * applet and the window are libnx's own services, which _exit closes
+ * (__libnx_exit -> __appExit, in libnx's init.c). */
+static void chain_teardown(void)
+{
+    Thread t;
+    Result rc;
+
+    if (R_FAILED(threadCreate(&t, teardown_body, NULL, NULL, 0x20000, 0x2C, -2))
+            || R_FAILED(threadStart(&t))) {
+        fprintf(stderr, "[switch] teardown thread not started: nothing torn down\n");
+        return;
+    }
+    rc = waitSingleHandle(t.handle, 2000000000ull);
+    if (R_FAILED(rc)) {
+        svcSetThreadActivity(t.handle, ThreadActivity_Paused);
+        fprintf(stderr, "[switch] teardown still busy after 2 s (0x%X): left paused\n", rc);
+        return;
+    }
+    threadClose(&t);
+}
+
+/* NF_HANDOFF relaunch: the system starts the application again, so the
+ * process only has to end. The kernel and the services free what it held. */
+static void __attribute__((noreturn)) nx_end_process(void)
+{
+    int paused = pause_threads(0);
+    clk_restore();
+    fprintf(stderr, "[switch] %d threads paused, process ends for the relaunch\n", paused);
+    log_flush(0);
+    svcExitProcess();
+    __builtin_unreachable();
+}
+
+static void nx_exit(void)
+{
+    Handle self = threadGetCurHandle();
+    int paused;
+
+    clk_restore();
     if (self != envGetMainThreadHandle()) {
         /* exit() from a guest thread (the title quitting): hbloader cannot
          * take over from here, see above. Back to the HOME menu. */
+        pause_threads(0);
         fprintf(stderr, "[switch] exit on a guest thread: ending the process\n");
         log_flush(0);
         svcExitProcess();
+    }
+    if (s_next_load) {
+        if (!nf_gl_hold_swaps())
+            fprintf(stderr, "[switch] a swap still runs after 1 s: EGL may stay locked\n");
+        paused = pause_threads(s_audio_thread);
+        fprintf(stderr, "[switch] %d threads paused, tearing down for the other image\n",
+                paused);
+        chain_teardown();
+        pause_threads(0);   /* the audio thread, if SDL did not end it */
+    } else {
+        paused = pause_threads(0);
     }
     fprintf(stderr, "[switch] %d threads paused, %s\n", paused,
             s_next_load ? "starting the other image" : "back to hbloader");
@@ -685,7 +766,8 @@ static void nx_exit(void)
         s_log_thread_up = 0;
     }
     log_flush(0);
-    /* Not exit's stdio cleanup: a paused thread may hold a stream's lock. */
+    /* Not exit's stdio cleanup: a paused thread may hold a stream's lock.
+     * _exit still closes libnx's services (__appExit). */
     _exit(0);
 }
 
@@ -954,15 +1036,22 @@ const char *nf_cache_dir(void)
 /* ── The two calls main.c makes ────────────────────────────────── */
 
 #define NF_HANDOFF_FILE "nightfire_handoff.txt"
+/* The title of our forwarder, which starts <folder>/nightfire.nro. */
+#define NF_FORWARDER_ID 0x01FF3030374E0000ull
+
+static char s_argv0[300];
 
 void nf_platform_init(int argc, char **argv, char *exe_dir, size_t cap)
 {
     char handoff[300];
     struct stat st;
     int handed;
+    Result redirect_rc = 0;
 
     s_t0 = armGetSystemTick();
     reg_add(envGetMainThreadHandle(), 0);
+    if (argc > 0 && argv[0])
+        snprintf(s_argv0, sizeof s_argv0, "%s", argv[0]);
     if (argc > 0 && argv[0] && strncmp(argv[0], "sdmc:/", 6) == 0) {
         char *slash;
         snprintf(s_dir, sizeof s_dir, "%s", argv[0]);
@@ -984,10 +1073,42 @@ void nf_platform_init(int argc, char **argv, char *exe_dir, size_t cap)
     snprintf(handoff, sizeof handoff, "%s/" NF_HANDOFF_FILE, s_dir);
     handed = stat(handoff, &st) == 0;
 
+#ifndef NIGHTFIRE_DRIVING
+    /* A relaunch for the driving image (nf_platform_exec): the forwarder
+     * always starts this NRO, which hands over to the driving one at once,
+     * before any GPU, audio or SDL state exists. The driving image reads and
+     * deletes the handoff file. */
+    if (handed && load_env_file(NF_HANDOFF_FILE)
+            && getenv("NF_HANDOFF_TARGET")
+            && strcmp(getenv("NF_HANDOFF_TARGET"), "nightfire_driving") == 0) {
+        char nro[300];
+        Result rc = 0;
+        snprintf(nro, sizeof nro, "%s/nightfire_driving.nro", s_dir);
+        if (stat(nro, &st) == 0 && envHasNextLoad()
+                && R_SUCCEEDED(rc = envSetNextLoad(nro, nro))) {
+            FILE *lf;
+            snprintf(s_log_path, sizeof s_log_path, "%s/nightfire_log.txt", s_dir);
+            if ((lf = fopen(s_log_path, "a")) != NULL) {
+                fprintf(lf, "[HANDOFF] nightfire.nro started at system tick %llu ms:"
+                            " straight on to %s\n", (unsigned long long)tick_ms(), nro);
+                fclose(lf);
+            }
+            exit(0);
+        }
+        unsetenv("NF_HANDOFF_TARGET");
+        handed = 0;
+        remove(handoff);   /* this image boots: no launch data for it */
+        redirect_rc = rc ? rc : 1;
+    }
+#endif
+
     /* The log file always: sent by a netloader that is no nxlink client
      * (the test harness), nxlinkStdio took stdout away from it. */
     if (!log_open(handed))
         fprintf(stderr, "[switch] log device unavailable\n");
+    if (redirect_rc)
+        fprintf(stderr, "[HANDOFF] driving image named by the handoff file, not startable"
+                        " (0x%X): normal boot\n", redirect_rc);
     atexit(nx_exit);
 
     if (!load_env_file("nightfire_env.txt"))
@@ -1018,6 +1139,9 @@ void nf_platform_init(int argc, char **argv, char *exe_dir, size_t cap)
                    : "applet mode: start it from a game (hold R) for full memory",
                (unsigned long)(total >> 20), (unsigned long)(used >> 20));
     }
+    if (handed)
+        printf("[HANDOFF] %s started at system tick %llu ms\n",
+               s_argv0[0] ? s_argv0 : "?", (unsigned long long)tick_ms());
     clk_apply();
     {
         extern void xbox_OverlayAddRow(const char *, void (*)(char *, size_t), void (*)(int));
@@ -1026,10 +1150,46 @@ void nf_platform_init(int argc, char **argv, char *exe_dir, size_t cap)
     prof_start();
 }
 
-/* prog: <folder>/nightfire or <folder>/nightfire_driving (main.c). hbloader
- * loads <prog>.nro once this program has left. The environment does not
- * survive that, so the variables main.c just set for the other image go
- * through NF_HANDOFF_FILE, which its nf_platform_init reads and deletes.
+/* NF_HANDOFF=relaunch|chain, else relaunch when this process is our forwarder
+ * running an NRO of the game's folder: the system then starts a fresh
+ * process, as the Xbox reboots between images. Chain otherwise: applet mode
+ * cannot relaunch, and under hbmenu's forwarder or a netloader a relaunch
+ * would start hbmenu, not the game. */
+static int handoff_relaunch(void)
+{
+    const char *m = getenv("NF_HANDOFF");
+    u64 pid = 0;
+    AppletType at = appletGetAppletType();
+    size_t n = strlen(s_dir);
+    int app = at == AppletType_Application || at == AppletType_SystemApplication;
+    int ours;
+
+    svcGetInfo(&pid, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
+    ours = app && pid == NF_FORWARDER_ID
+        && strncmp(s_argv0, s_dir, n) == 0 && s_argv0[n] == '/';
+    fprintf(stderr, "[HANDOFF] program %016llX, applet type %d, argv[0] %s: %s\n",
+            (unsigned long long)pid, (int)at, s_argv0[0] ? s_argv0 : "?",
+            ours ? "our forwarder" : "not our forwarder");
+    if (m && strcmp(m, "chain") == 0)
+        return 0;
+    if (m && strcmp(m, "relaunch") == 0) {
+        if (!app)
+            fprintf(stderr, "[HANDOFF] NF_HANDOFF=relaunch in applet mode: chain instead\n");
+        return app;
+    }
+    return ours;
+}
+
+/* prog: <folder>/nightfire or <folder>/nightfire_driving (main.c). The
+ * environment does not survive the handoff, so the variables main.c just set
+ * for the other image go through NF_HANDOFF_FILE, with the image they are
+ * for (NF_HANDOFF_TARGET); that image's nf_platform_init reads and deletes
+ * it. Two ways to get there:
+ *   relaunch  appletRestartProgram, and this process ends; the forwarder
+ *             starts nightfire.nro, which hands over to the driving NRO at
+ *             once when the file names it (nf_platform_init)
+ *   chain     hbloader loads <prog>.nro once this program has left, in this
+ *             same process (nx_exit tears down what it can)
  * Returns only when the handoff could not be set up (errno says why). */
 void nf_platform_exec(const char *prog)
 {
@@ -1037,28 +1197,41 @@ void nf_platform_exec(const char *prog)
         "RECOMP_LAUNCH_PATH", "RECOMP_LAUNCH_TITLEID", "RECOMP_CMDLINE",
         "RECOMP_LAUNCH_DATA_FILE",
     };
+    const char *base = strrchr(prog, '/');
     char nro[300], handoff[300];
     struct stat st;
     FILE *f;
     Result rc;
 
+    fprintf(stderr, "[HANDOFF] XLaunchNewImage at system tick %llu ms\n",
+            (unsigned long long)tick_ms());
     snprintf(nro, sizeof nro, "%s.nro", prog);
     if (stat(nro, &st) != 0) {
         errno = ENOENT;
         return;
     }
-    if (!envHasNextLoad()) {
-        fprintf(stderr, "[switch] this loader cannot start another NRO\n");
-        errno = ENOSYS;
-        return;
-    }
     snprintf(handoff, sizeof handoff, "%s/" NF_HANDOFF_FILE, s_dir);
     if (!(f = fopen(handoff, "w")))
         return;
+    fprintf(f, "NF_HANDOFF_TARGET=%s\n", base ? base + 1 : prog);
     for (size_t i = 0; i < sizeof carry / sizeof carry[0]; i++)
         if (getenv(carry[i]))
             fprintf(f, "%s=%s\n", carry[i], getenv(carry[i]));
     fclose(f);
+
+    if (handoff_relaunch()) {
+        if (R_SUCCEEDED(rc = appletRestartProgram(NULL, 0))) {
+            fprintf(stderr, "[HANDOFF] relaunch requested for %s\n", nro);
+            nx_end_process();
+        }
+        fprintf(stderr, "[HANDOFF] appletRestartProgram failed (0x%X): chain instead\n", rc);
+    }
+    if (!envHasNextLoad()) {
+        fprintf(stderr, "[switch] this loader cannot start another NRO\n");
+        remove(handoff);
+        errno = ENOSYS;
+        return;
+    }
     if (R_FAILED(rc = envSetNextLoad(nro, nro))) {
         fprintf(stderr, "[switch] envSetNextLoad(%s) failed: 0x%X\n", nro, rc);
         remove(handoff);

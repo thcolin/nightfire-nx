@@ -142,7 +142,51 @@ int nf_gl_window(int *w, int *h)
     return ew > 0 && eh > 0;
 }
 
+/* Held around each swap: eglSwapBuffers takes the EGL display's lock and the
+ * NWindow's, which nf_gl_shutdown and libnx's exit (__nx_win_exit) need. */
+static Mutex s_swap_gate;
+
 void nf_gl_swap(void)
 {
+    static int shown;
+    mutexLock(&s_swap_gate);
     eglSwapBuffers(s_dpy, s_surf);
+    mutexUnlock(&s_swap_gate);
+    /* The handoff's measure: system ticks run across both images. */
+    if (!shown++)
+        fprintf(stderr, "[HANDOFF] first frame at system tick %llu ms\n",
+                (unsigned long long)(armTicksToNs(armGetSystemTick()) / 1000000ull));
+}
+
+int nf_gl_hold_swaps(void)
+{
+    for (int i = 0; i < 100; i++) {
+        if (mutexTryLock(&s_swap_gate))
+            return 1;
+        svcSleepThread(10000000ull);
+    }
+    return 0;
+}
+
+/* Called with every other thread paused: the contexts current on the NV2A
+ * and compile threads stay theirs, eglTerminate frees the rest. */
+int nf_gl_shutdown(void)
+{
+    EGLBoolean mc, dc = EGL_TRUE, ds = EGL_TRUE, t;
+
+    if (s_dpy == EGL_NO_DISPLAY)
+        return 0;
+    mc = eglMakeCurrent(s_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    if (s_ctx != EGL_NO_CONTEXT)
+        dc = eglDestroyContext(s_dpy, s_ctx);
+    if (s_surf != EGL_NO_SURFACE)
+        ds = eglDestroySurface(s_dpy, s_surf);
+    t = eglTerminate(s_dpy);
+    eglReleaseThread();
+    fprintf(stderr, "[GPUBE] EGL torn down: make current none %d, destroy context %d, "
+                    "destroy surface %d, terminate %d\n", mc, dc, ds, t);
+    s_ctx = EGL_NO_CONTEXT;
+    s_surf = EGL_NO_SURFACE;
+    s_dpy = EGL_NO_DISPLAY;
+    return t == EGL_TRUE;
 }

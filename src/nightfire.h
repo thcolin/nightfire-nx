@@ -35,6 +35,14 @@ void nf_gl_swap(void);
  * Called once, after nf_gl_init. */
 int nf_gl_worker(void);
 
+/* The Switch's in-process handoff: the context released and the display
+ * terminated, so the next image starts on a closed GPU channel. 1 when
+ * eglTerminate succeeded. */
+int nf_gl_shutdown(void);
+/* No swap in progress, and none after: 0 when one has not ended within 1 s.
+ * Before the threads are paused for the in-process handoff. */
+int nf_gl_hold_swaps(void);
+
 /* A folder for files kept from run to run (the GL program cache):
  * cache/ beside the executable. */
 const char *nf_cache_dir(void);
