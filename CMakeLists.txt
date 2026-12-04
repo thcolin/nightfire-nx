@@ -26,6 +26,11 @@ if(NINTENDO_SWITCH)
 else()
     set(NF_PLATFORM_SOURCES src/platform_posix.c)
 endif()
+# The GL back end; its context comes from the platform glue (nf_gl_init).
+if(APPLE)
+    list(APPEND NF_PLATFORM_SOURCES src/gl_context_cgl.c)
+    find_library(NF_GL_LIB OpenGL REQUIRED)
+endif()
 
 # nightfire_add_exe(<name> <main|driving>)
 function(nightfire_add_exe name target)
@@ -39,6 +44,7 @@ function(nightfire_add_exe name target)
         src/recomp_manual.c
         src/manual_${target}.c
         src/nightfire_stubs.c
+        src/nv2a_gl_backend.c
         ${NF_PLATFORM_SOURCES}
         ${gen_sources})
     target_include_directories(${name} PRIVATE
@@ -48,6 +54,9 @@ function(nightfire_add_exe name target)
         ${XBOXRECOMP_DIR}/src/kernel
         ${XBOXRECOMP_DIR}/src/d3d)
     target_link_libraries(${name} PRIVATE xboxrecomp)
+    if(APPLE)
+        target_link_libraries(${name} PRIVATE ${NF_GL_LIB})
+    endif()
     # The lifted code's `if ((x == 0))` warns thousands of times.
     target_compile_options(${name} PRIVATE -Wno-parentheses-equality
                            -Wno-unused-variable -Wno-unused-label)

@@ -19,6 +19,3 @@ size_t nf_key_label(const char *k1, const char *k2, char *out, size_t cap)
 { (void)k1; (void)k2; (void)out; (void)cap; return 0; }
 void nf_backend_menu_box(int on, int x0, int y0, int x1, int y1)
 { (void)on; (void)x0; (void)y0; (void)x1; (void)y1; }
-
-/* Until the GL back end lands: the CPU rasteriser. */
-void nightfire_gpu_backend_register(void) {}

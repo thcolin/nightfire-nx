@@ -1,0 +1,3119 @@
+/*
+ * OpenGL render back end for the NV2A pushbuffer executor.
+ *
+ * A port of nv2a_d3d11_backend.c (stefredcore's Direct3D 11 back end) to
+ * OpenGL 4.1 core, the profile both macOS and Mesa (nouveau, on the Switch's
+ * Tegra X1) offer: GLSL 410, no compute shaders, no SSBOs, no buffer storage,
+ * no glClipControl. Same contract (nv2a_backend.h), same behaviour, same
+ * structure; where a function here has a twin there, the two keep in step.
+ *
+ * The executor (xboxrecomp src/kernel/nv2a_pb_exec.c) decodes the title's GPU
+ * work and, by default, rasterises it on the CPU. That is what holds 3D scenes
+ * to a few frames per second -- on the Switch's A57s, to none worth playing.
+ * Registered with nv2a_backend_register(), this file draws the same triangles
+ * on the host GPU instead, with the register combiners as a pixel shader and
+ * the title's vertex programs as vertex shaders (NV2A_BACKEND_CAP_PROGRAM).
+ *
+ * Coherence with guest memory is kept at surface granularity rather than per
+ * draw. A colour surface lives in a texture attached to a framebuffer object
+ * while it is the one being drawn; when the title moves to another surface,
+ * and at every flip, it is copied back to guest memory. When a surface becomes
+ * current again it is uploaded from guest memory first. So the window (which
+ * shows guest memory), render-to-texture (textures are decoded from guest
+ * memory) and anything the CPU writes into a surface all see what they would
+ * without this back end.
+ *
+ * Surfaces are kept the right way up: surface row y is row y of its texture,
+ * and so of guest memory, of glReadPixels and of glTexSubImage2D. The vertex
+ * shaders map surface row 0 to clip y = -1 (the bottom of GL's window), the
+ * opposite of D3D, and the scissor takes surface rows as they are. Depth is
+ * D3D's [0, 1] written as GL's [-w, w] (z * 2 - w), with depth clamping for
+ * D3D's DepthClipEnable = FALSE.
+ *
+ * The context comes from the platform glue (nightfire.h): nf_gl_init() makes
+ * one current on the NV2A thread the first time this file draws, and on any
+ * platform but macOS -- whose OpenGL.framework exports the 4.1 core profile --
+ * nf_gl_proc() loads every entry point. If either fails, or a shader does not
+ * build, the back end unregisters itself and the CPU rasteriser draws from the
+ * next batch on.
+ *
+ * Left out of the D3D11 file, which drew for a Windows window:
+ *   - RECOMP_GPUBE_SCALE / _SIZE / _SCALE_X and RECOMP_GPUBE_NO_AA (drawing
+ *     above the title's resolution): the large surface only ever reached the
+ *     screen through xbox_FramebufferWindowSetGpu's shared DXGI texture; here
+ *     the window shows guest memory, which is at the title's size whatever is
+ *     drawn. Everything is drawn at the title's size.
+ *   - The widescreen HUD squeeze and menu boxes (RECOMP_DISPLAY_ASPECT,
+ *     nf_backend_menu_box), which belong to the enhanced PC game's window.
+ *   - RECOMP_GPUBE_ANISO, also the enhanced game's, and an extension in 4.1.
+ *   - RECOMP_GPUBE_VSH_CHECK, which ran the vertex programs in a compute
+ *     shader to compare them with the CPU interpreter.
+ *   - The shader_cache\ folder of compiled programs: GL 4.1 has no portable
+ *     binary format (macOS offers none); Mesa keeps its own shader cache.
+ *   - Blend constants: D3D could only offer the constant colour for both
+ *     GL_CONSTANT_COLOR and GL_CONSTANT_ALPHA; GL takes the title's factor as
+ *     it is.
+ *
+ * Everything runs on the NV2A poll thread, one call at a time.
+ */
+#include <math.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+
+#ifdef __APPLE__
+#define GL_SILENCE_DEPRECATION
+#include <OpenGL/gl3.h>
+#else
+#include <GL/glcorearb.h>       /* no prototypes: loaded through nf_gl_proc */
+#endif
+
+#include "nightfire.h"
+#include "nv2a_backend.h"
+#include "nv2a_vsh_interp.h"  /* the interpreter the GPU programs transcribe */
+#include "d3d8_swizzle.h"     /* the executor's own swizzle, expand and DXT helpers */
+
+/* A toolkit without swizzled-surface fields or the shadow mode: every surface
+ * is linear and there is no comparison. */
+#ifdef NV2A_BACKEND_SURFACE_SWIZZLE
+#define SURF_SWZ(s)   ((s)->swizzled != 0)
+#define SURF_SWZ_W(s) ((s)->swz_w)
+#define SURF_SWZ_H(s) ((s)->swz_h)
+#else
+#define SURF_SWZ(s)   0
+#define SURF_SWZ_W(s) 0u
+#define SURF_SWZ_H(s) 0u
+#endif
+#ifndef NV2A_BACKEND_HAS_SHADOW
+#define nv2a_backend_shadow() 0
+#endif
+
+extern ptrdiff_t g_xbox_mem_offset;
+#define GUEST(va) ((uint8_t *)g_xbox_mem_offset + (uint32_t)(va))
+
+/* ---- GL entry points ---------------------------------------------------- */
+
+/* Every GL function this file calls. macOS links them from OpenGL.framework;
+ * elsewhere each is a pointer filled by nf_gl_proc (gl_load). */
+#define GL_FUNCS(X) \
+    X(glGetString, PFNGLGETSTRINGPROC) \
+    X(glGetIntegerv, PFNGLGETINTEGERVPROC) \
+    X(glGetError, PFNGLGETERRORPROC) \
+    X(glEnable, PFNGLENABLEPROC) \
+    X(glDisable, PFNGLDISABLEPROC) \
+    X(glViewport, PFNGLVIEWPORTPROC) \
+    X(glScissor, PFNGLSCISSORPROC) \
+    X(glColorMask, PFNGLCOLORMASKPROC) \
+    X(glDepthMask, PFNGLDEPTHMASKPROC) \
+    X(glDepthFunc, PFNGLDEPTHFUNCPROC) \
+    X(glStencilMask, PFNGLSTENCILMASKPROC) \
+    X(glStencilFunc, PFNGLSTENCILFUNCPROC) \
+    X(glStencilOp, PFNGLSTENCILOPPROC) \
+    X(glBlendFunc, PFNGLBLENDFUNCPROC) \
+    X(glBlendEquation, PFNGLBLENDEQUATIONPROC) \
+    X(glBlendColor, PFNGLBLENDCOLORPROC) \
+    X(glPolygonOffset, PFNGLPOLYGONOFFSETPROC) \
+    X(glPixelStorei, PFNGLPIXELSTOREIPROC) \
+    X(glReadPixels, PFNGLREADPIXELSPROC) \
+    X(glClearBufferfv, PFNGLCLEARBUFFERFVPROC) \
+    X(glClearBufferiv, PFNGLCLEARBUFFERIVPROC) \
+    X(glClearBufferfi, PFNGLCLEARBUFFERFIPROC) \
+    X(glGenTextures, PFNGLGENTEXTURESPROC) \
+    X(glDeleteTextures, PFNGLDELETETEXTURESPROC) \
+    X(glBindTexture, PFNGLBINDTEXTUREPROC) \
+    X(glActiveTexture, PFNGLACTIVETEXTUREPROC) \
+    X(glTexImage2D, PFNGLTEXIMAGE2DPROC) \
+    X(glTexSubImage2D, PFNGLTEXSUBIMAGE2DPROC) \
+    X(glTexParameteri, PFNGLTEXPARAMETERIPROC) \
+    X(glGenSamplers, PFNGLGENSAMPLERSPROC) \
+    X(glBindSampler, PFNGLBINDSAMPLERPROC) \
+    X(glSamplerParameteri, PFNGLSAMPLERPARAMETERIPROC) \
+    X(glSamplerParameterf, PFNGLSAMPLERPARAMETERFPROC) \
+    X(glGenFramebuffers, PFNGLGENFRAMEBUFFERSPROC) \
+    X(glBindFramebuffer, PFNGLBINDFRAMEBUFFERPROC) \
+    X(glFramebufferTexture2D, PFNGLFRAMEBUFFERTEXTURE2DPROC) \
+    X(glFramebufferRenderbuffer, PFNGLFRAMEBUFFERRENDERBUFFERPROC) \
+    X(glCheckFramebufferStatus, PFNGLCHECKFRAMEBUFFERSTATUSPROC) \
+    X(glGenRenderbuffers, PFNGLGENRENDERBUFFERSPROC) \
+    X(glDeleteRenderbuffers, PFNGLDELETERENDERBUFFERSPROC) \
+    X(glBindRenderbuffer, PFNGLBINDRENDERBUFFERPROC) \
+    X(glRenderbufferStorage, PFNGLRENDERBUFFERSTORAGEPROC) \
+    X(glGenBuffers, PFNGLGENBUFFERSPROC) \
+    X(glDeleteBuffers, PFNGLDELETEBUFFERSPROC) \
+    X(glBindBuffer, PFNGLBINDBUFFERPROC) \
+    X(glBindBufferRange, PFNGLBINDBUFFERRANGEPROC) \
+    X(glBufferData, PFNGLBUFFERDATAPROC) \
+    X(glMapBufferRange, PFNGLMAPBUFFERRANGEPROC) \
+    X(glUnmapBuffer, PFNGLUNMAPBUFFERPROC) \
+    X(glGenVertexArrays, PFNGLGENVERTEXARRAYSPROC) \
+    X(glBindVertexArray, PFNGLBINDVERTEXARRAYPROC) \
+    X(glEnableVertexAttribArray, PFNGLENABLEVERTEXATTRIBARRAYPROC) \
+    X(glDisableVertexAttribArray, PFNGLDISABLEVERTEXATTRIBARRAYPROC) \
+    X(glVertexAttribPointer, PFNGLVERTEXATTRIBPOINTERPROC) \
+    X(glCreateShader, PFNGLCREATESHADERPROC) \
+    X(glShaderSource, PFNGLSHADERSOURCEPROC) \
+    X(glCompileShader, PFNGLCOMPILESHADERPROC) \
+    X(glGetShaderiv, PFNGLGETSHADERIVPROC) \
+    X(glGetShaderInfoLog, PFNGLGETSHADERINFOLOGPROC) \
+    X(glDeleteShader, PFNGLDELETESHADERPROC) \
+    X(glCreateProgram, PFNGLCREATEPROGRAMPROC) \
+    X(glAttachShader, PFNGLATTACHSHADERPROC) \
+    X(glLinkProgram, PFNGLLINKPROGRAMPROC) \
+    X(glGetProgramiv, PFNGLGETPROGRAMIVPROC) \
+    X(glGetProgramInfoLog, PFNGLGETPROGRAMINFOLOGPROC) \
+    X(glDeleteProgram, PFNGLDELETEPROGRAMPROC) \
+    X(glUseProgram, PFNGLUSEPROGRAMPROC) \
+    X(glGetUniformLocation, PFNGLGETUNIFORMLOCATIONPROC) \
+    X(glGetUniformBlockIndex, PFNGLGETUNIFORMBLOCKINDEXPROC) \
+    X(glUniformBlockBinding, PFNGLUNIFORMBLOCKBINDINGPROC) \
+    X(glUniform1i, PFNGLUNIFORM1IPROC) \
+    X(glUniform1ui, PFNGLUNIFORM1UIPROC) \
+    X(glUniform4ui, PFNGLUNIFORM4UIPROC) \
+    X(glDrawArrays, PFNGLDRAWARRAYSPROC) \
+    X(glDrawElements, PFNGLDRAWELEMENTSPROC)
+
+#ifdef __APPLE__
+static int gl_load(void) { return 1; }
+#else
+#define GL_DECL(name, type) static type name;
+GL_FUNCS(GL_DECL)
+#undef GL_DECL
+
+static int gl_load(void)
+{
+    int ok = 1;
+#define GL_LOAD(name, type) \
+    if (!(name = (type)nf_gl_proc(#name))) { \
+        fprintf(stderr, "[GPUBE] no %s\n", #name); \
+        ok = 0; \
+    }
+    GL_FUNCS(GL_LOAD)
+#undef GL_LOAD
+    return ok;
+}
+#endif
+
+/* RECOMP_GPUBE_GLCHECK=1: glGetError after every clear and draw, logged with
+ * where it was seen (the first 32). */
+static void gl_check(const char *where)
+{
+    static int on = -1, shown;
+    GLenum e;
+    if (on < 0)
+        on = getenv("RECOMP_GPUBE_GLCHECK") != NULL;
+    if (!on)
+        return;
+    while ((e = glGetError()) != GL_NO_ERROR)
+        if (shown++ < 32)
+            fprintf(stderr, "[GPUBE] GL error %04X at %s\n", e, where);
+}
+
+/* ---- Shaders ------------------------------------------------------------ */
+
+static GLuint s_p_tex, s_p_col;
+static GLuint s_p_tex_w, s_p_col_w, s_p_full_w;   /* W-buffer variants */
+static GLuint s_fs_full, s_fs_full_w, s_fs_full_wv;  /* ... the last from the perspective w (draw_program) */
+static GLuint s_p_full;
+static GLuint s_vao, s_fbo, s_rfbo;
+static GLint  s_ub_align = 256;
+static int    s_565;                    /* GL_RGB565 is colour-renderable here */
+static int    s_failed, s_ready;
+static uint32_t s_frame = 1;
+
+/* Uniform block bindings and texture units, the same for every program. */
+enum { UB_C = 0, UB_F = 1, UB_P = 2 };
+#define UNIT_SCRATCH 15                 /* uploads; no program samples it */
+
+static const char s_glsl_head[] = "#version 410 core\n";
+
+static const char s_glsl_c[] =
+"layout(std140) uniform UC {\n"
+"  vec4 vp;   /* 2/w, 2/h, 1/zscale, 0 */\n"
+"  vec4 tx;   /* 1/tex_w, 1/tex_h, alpha_ref (0..255), alpha_func (0..7) */\n"
+"  vec4 wd;   /* W-buffer: clip min, 1/(clip max - clip min) */\n"
+"};\n";
+
+/* The alpha test (alpha_test_pass in nv2a_pb_exec.c): alpha in 0..255
+ * against SET_ALPHA_REF by SET_ALPHA_FUNC (tx.w, 7 when off). */
+static const char s_glsl_atest[] =
+"bool apass(float a) {\n"
+"  int f = int(tx.w); float v = floor(clamp(a, 0.0, 1.0) * 255.0 + 0.5), r = tx.z;\n"
+"  if (f == 0) return false;\n"
+"  if (f == 1) return v < r;\n"
+"  if (f == 2) return v == r;\n"
+"  if (f == 3) return v <= r;\n"
+"  if (f == 4) return v > r;\n"
+"  if (f == 5) return v != r;\n"
+"  if (f == 6) return v >= r;\n"
+"  return true;\n"
+"}\n";
+
+static const char s_glsl_vs[] =
+"layout(location = 0) in vec3 a_p; layout(location = 1) in float a_rhw;\n"
+"layout(location = 2) in vec4 a_c; layout(location = 3) in vec2 a_uv;\n"
+"out vec4 v_c; out vec2 v_uv; noperspective out float v_rw;\n"
+"void main() {\n"
+"  float w = 1.0 / max(a_rhw, 1e-20);\n"
+"  float x = a_p.x * vp.x - 1.0, y = a_p.y * vp.y - 1.0, z = clamp(a_p.z * vp.z, 0.0, 1.0);\n"
+"  gl_Position = vec4(x * w, y * w, (z * 2.0 - 1.0) * w, w);\n"
+"  v_c = a_c; v_uv = a_uv * tx.xy; v_rw = a_rhw;\n"
+"}\n";
+
+/* 1/w is linear across the screen, so interpolated without perspective it
+ * gives each pixel its own w (wbuf_on). TEX and WBUF select the variant. */
+static const char s_glsl_fs[] =
+"in vec4 v_c; in vec2 v_uv; noperspective in float v_rw;\n"
+"uniform sampler2D t0;\n"
+"layout(location = 0) out vec4 o_c;\n"
+"void main() {\n"
+"#if WBUF\n"
+"  gl_FragDepth = clamp((1.0 / max(v_rw, 1e-30) - wd.x) * wd.y, 0.0, 1.0);\n"
+"#endif\n"
+"#if TEX\n"
+"  vec4 c = texture(t0, v_uv) * v_c;\n"
+"#else\n"
+"  vec4 c = v_c;\n"
+"#endif\n"
+"  if (!apass(c.a)) discard;\n"
+"  o_c = c;\n"
+"}\n";
+
+typedef struct { float vp[4]; float tx[4]; float wd[4]; } Consts;
+
+/* The full pixel pipeline: a line-for-line port of what the CPU rasteriser
+ * does per pixel when the register combiners are in use -- xf_rows and
+ * rc_stage_fetch in nv2a_pb_exec.c, nv2a_rc_eval in nv2a_combiner.c (which in
+ * turn follow xemu's psh.c). Keep the two in step: when the C changes, this
+ * changes the same way. CQ is the colours' and fog's interpolation
+ * (persp_color); WBUF 1 takes depth from 1/w, 2 from w (draw_program). */
+static const char s_glsl_f[] =
+"layout(std140) uniform UF {\n"
+"  uvec4 cw[8];      /* color_icw, alpha_icw, color_ocw, alpha_ocw */\n"
+"  vec4  fac0[8];\n"
+"  vec4  fac1[8];\n"
+"  uvec4 fin;        /* final0, final1, control, stage_program */\n"
+"  vec4  fc0, fc1;   /* final_c0, final_c1 */\n"
+"  vec4  fogc;       /* fog colour rgb */\n"
+"  uvec4 stg;        /* clip_plane_mode, stage_valid, cube mask */\n"
+"  vec4  tsc[4];     /* per stage: u, v scale to [0,1] */\n"
+"};\n";
+
+static const char s_glsl_full_vs[] =
+"layout(location = 0) in vec3 a_p; layout(location = 1) in float a_rhw;\n"
+"layout(location = 2) in vec4 a_d0; layout(location = 3) in vec4 a_d1;\n"
+"layout(location = 4) in float a_fog; layout(location = 5) in vec4 a_t0;\n"
+"layout(location = 6) in vec4 a_t1; layout(location = 7) in vec4 a_t2;\n"
+"layout(location = 8) in vec4 a_t3;\n"
+"CQ out vec4 v_d0; CQ out vec4 v_d1; CQ out float v_fog;\n"
+"out vec4 v_t0; out vec4 v_t1; out vec4 v_t2; out vec4 v_t3;\n"
+"noperspective out float v_rw;\n"
+"void main() {\n"
+"  float w = 1.0 / max(a_rhw, 1e-20);\n"
+"  float x = a_p.x * vp.x - 1.0, y = a_p.y * vp.y - 1.0, z = clamp(a_p.z * vp.z, 0.0, 1.0);\n"
+"  gl_Position = vec4(x * w, y * w, (z * 2.0 - 1.0) * w, w);\n"
+"  v_d0 = a_d0; v_d1 = a_d1; v_fog = a_fog;\n"
+"  v_t0 = a_t0; v_t1 = a_t1; v_t2 = a_t2; v_t3 = a_t3; v_rw = a_rhw;\n"
+"}\n";
+
+static const char s_glsl_full_fs[] =
+"CQ in vec4 v_d0; CQ in vec4 v_d1; CQ in float v_fog;\n"
+"in vec4 v_t0; in vec4 v_t1; in vec4 v_t2; in vec4 v_t3;\n"
+"noperspective in float v_rw;\n"
+"#if WBUF == 2\n"
+"in float v_wv;\n"
+"#endif\n"
+"uniform sampler2D tx2[4]; uniform samplerCube txc[4];\n"
+"layout(location = 0) out vec4 o_c;\n"
+"bool bit(uint v, uint n) { return ((v >> n) & 1u) != 0u; }\n"
+/* sampler arrays by constant index only */
+"vec4 tex2(uint s, vec2 uv) {\n"
+"  if (s == 0u) return texture(tx2[0], uv); if (s == 1u) return texture(tx2[1], uv);\n"
+"  if (s == 2u) return texture(tx2[2], uv); return texture(tx2[3], uv);\n"
+"}\n"
+"vec4 texc(uint s, vec3 c) {\n"
+"  if (s == 0u) return texture(txc[0], c); if (s == 1u) return texture(txc[1], c);\n"
+"  if (s == 2u) return texture(txc[2], c); return texture(txc[3], c);\n"
+"}\n"
+/* rc_texel: a stage with no usable texture reads 1. */
+"vec4 texel2d(uint s, vec2 uv) {\n"
+"  if (!bit(stg.y, s)) return vec4(1.0);\n"
+"  return tex2(s, uv * tsc[s].xy);\n"
+"}\n"
+/* rc_stage_fetch */
+"vec4 fetch(uint s, vec4 c) {\n"
+"  uint mode = (fin.w >> (s * 5u)) & 0x1Fu;\n"
+"  if (mode == 0u) return vec4(0.0, 0.0, 0.0, 1.0);\n"
+"  if (mode == 1u || mode == 2u) { float q = c.w != 0.0 ? c.w : 1.0; return texel2d(s, c.xy / q); }\n"
+"  if (mode == 3u) {\n"
+"    if (!bit(stg.z, s)) return texel2d(s, c.xy);\n"
+"    if (!bit(stg.y, s)) return vec4(1.0);\n"
+"    return texc(s, c.xyz);\n"
+"  }\n"
+"  if (mode == 4u) return clamp(c, 0.0, 1.0);\n"
+"  if (mode == 5u) {\n"
+"    for (uint j = 0u; j < 4u; j++) {\n"
+"      bool ge = bit(stg.x, s * 4u + j);\n"
+"      if (ge ? c[j] >= 0.0 : c[j] < 0.0) discard;\n"
+"    }\n"
+"    return vec4(0.0);\n"
+"  }\n"
+"  return vec4(0.0);\n"
+"}\n"
+/* nv2a_rc_eval */
+"float map_in(float x, uint b) {\n"
+"  float p = max(x, 0.0); uint m = (b >> 5u) & 7u;\n"
+"  if (m == 0u) return p; if (m == 1u) return 1.0 - clamp(x, 0.0, 1.0); if (m == 2u) return 2.0 * p - 1.0;\n"
+"  if (m == 3u) return -2.0 * p + 1.0; if (m == 4u) return p - 0.5; if (m == 5u) return -p + 0.5;\n"
+"  if (m == 6u) return x; return -x;\n"
+"}\n"
+"float map_out(float x, uint m) {\n"
+"  if (m == 0x08u) return x - 0.5; if (m == 0x10u) return x * 2.0; if (m == 0x18u) return (x - 0.5) * 2.0;\n"
+"  if (m == 0x20u) return x * 4.0; if (m == 0x30u) return x * 0.5; return x;\n"
+"}\n"
+"vec3 map_out3(vec3 v, uint m) {\n"
+"  return clamp(vec3(map_out(v.x, m), map_out(v.y, m), map_out(v.z, m)), -1.0, 1.0);\n"
+"}\n"
+"vec4 R[16];\n"
+/* R by constant index only: written through a dynamic index, Apple's
+ * compiler kept two versions of a register apart, and the alpha test read
+ * the stale one (the Driving image's mission movies vanished). */
+"vec4 rd(uint i) {\n"
+"  switch (i) {\n"
+"    case 0u: return R[0]; case 1u: return R[1]; case 2u: return R[2]; case 3u: return R[3]; case\n"
+"    4u: return R[4]; case 5u: return R[5]; case 6u: return R[6]; case 7u: return R[7]; case 8u:\n"
+"    return R[8]; case 9u: return R[9]; case 10u: return R[10]; case 11u: return R[11]; case 12u:\n"
+"    return R[12]; case 13u: return R[13]; case 14u: return R[14]; case 15u: return R[15];\n"
+"  }\n"
+"  return vec4(0.0);\n"
+"}\n"
+"void wrgb(uint i, vec3 v) {\n"
+"  switch (i) {\n"
+"    case 1u: R[1].rgb = v; break; case 2u: R[2].rgb = v; break; case 3u: R[3].rgb = v; break; case\n"
+"    4u: R[4].rgb = v; break; case 5u: R[5].rgb = v; break; case 6u: R[6].rgb = v; break; case 7u:\n"
+"    R[7].rgb = v; break; case 8u: R[8].rgb = v; break; case 9u: R[9].rgb = v; break; case 10u:\n"
+"    R[10].rgb = v; break; case 11u: R[11].rgb = v; break; case 12u: R[12].rgb = v; break; case 13u:\n"
+"    R[13].rgb = v; break; case 14u: R[14].rgb = v; break; case 15u: R[15].rgb = v; break;\n"
+"  }\n"
+"}\n"
+"void wa(uint i, float v) {\n"
+"  switch (i) {\n"
+"    case 1u: R[1].a = v; break; case 2u: R[2].a = v; break; case 3u: R[3].a = v; break; case 4u:\n"
+"    R[4].a = v; break; case 5u: R[5].a = v; break; case 6u: R[6].a = v; break; case 7u: R[7].a = v;\n"
+"    break; case 8u: R[8].a = v; break; case 9u: R[9].a = v; break; case 10u: R[10].a = v; break;\n"
+"    case 11u: R[11].a = v; break; case 12u: R[12].a = v; break; case 13u: R[13].a = v; break; case\n"
+"    14u: R[14].a = v; break; case 15u: R[15].a = v; break;\n"
+"  }\n"
+"}\n"
+"vec3 read_rgb(uint b) {\n"
+"  vec4 r = rd(b & 0xFu); vec3 v = (b & 0x10u) != 0u ? r.aaa : r.rgb;\n"
+"  return vec3(map_in(v.x, b), map_in(v.y, b), map_in(v.z, b));\n"
+"}\n"
+"float read_alpha(uint b) { vec4 r = rd(b & 0xFu); return map_in((b & 0x10u) != 0u ? r.a : r.b, b); }\n"
+"vec4 ps() {\n"
+"  vec4 t[4];\n"
+"  t[0] = fetch(0u, v_t0); t[1] = fetch(1u, v_t1); t[2] = fetch(2u, v_t2); t[3] = fetch(3u, v_t3);\n"
+"  uint n = min(fin.z & 0xFFu, 8u), flags = fin.z >> 8u;\n"
+"  for (int k = 0; k < 16; k++) R[k] = vec4(0.0);\n"
+"  R[3] = vec4(fogc.rgb, v_fog); R[4] = v_d0; R[5] = v_d1;\n"
+"  R[8] = t[0]; R[9] = t[1]; R[10] = t[2]; R[11] = t[3];\n"
+"  R[12].a = (fin.w & 0x1Fu) != 0u ? t[0].a : 1.0;\n"
+"  for (uint s = 0u; s < n; s++) {\n"
+"    uint icw = cw[s].x, aicw = cw[s].y, ocw = cw[s].z, aocw = cw[s].w;\n"
+"    uint fl = ocw >> 12u, afl = aocw >> 12u;\n"
+"    R[1] = fac0[(flags & 0x010u) != 0u ? s : 0u]; R[2] = fac1[(flags & 0x100u) != 0u ? s : 0u];\n"
+"    bool mux = (flags & 1u) != 0u ? R[12].a >= 0.5 : (int(R[12].a * 255.0) & 1) != 0;\n"
+"    vec3 A = read_rgb(icw >> 24u), B = read_rgb(icw >> 16u), C = read_rgb(icw >> 8u), D = read_rgb(icw);\n"
+"    float aA = read_alpha(aicw >> 24u), aB = read_alpha(aicw >> 16u), aC = read_alpha(aicw >> 8u), aD = read_alpha(aicw);\n"
+"    float dab = dot(A, B), dcd = dot(C, D);\n"
+"    vec3 pab = (fl & 2u) != 0u ? vec3(dab) : A * B, pcd = (fl & 1u) != 0u ? vec3(dcd) : C * D;\n"
+"    vec3 sum = (fl & 4u) != 0u ? (mux ? pcd : pab) : pab + pcd;\n"
+"    uint mo = fl & 0x38u, amo = afl & 0x38u;\n"
+"    vec3 ab = map_out3(pab, mo), cd = map_out3(pcd, mo), ms = map_out3(sum, mo);\n"
+"    float apab = aA * aB, apcd = aC * aD, asum = (afl & 4u) != 0u ? (mux ? apcd : apab) : apab + apcd;\n"
+"    float aab = clamp(map_out(apab, amo), -1.0, 1.0), acd = clamp(map_out(apcd, amo), -1.0, 1.0);\n"
+"    float ams = clamp(map_out(asum, amo), -1.0, 1.0);\n"
+"    uint d;\n"
+"    d = (ocw >> 4u) & 0xFu; wrgb(d, ab); if ((fl & 0x80u) != 0u) wa(d, ab.z);\n"
+"    d = ocw & 0xFu;         wrgb(d, cd); if ((fl & 0x40u) != 0u) wa(d, cd.z);\n"
+"    d = (ocw >> 8u) & 0xFu; wrgb(d, ms);\n"
+"    d = (aocw >> 4u) & 0xFu; wa(d, aab);\n"
+"    d = aocw & 0xFu;         wa(d, acd);\n"
+"    d = (aocw >> 8u) & 0xFu; wa(d, ams);\n"
+"    R[0] = vec4(0.0);\n"
+"  }\n"
+"  vec4 o;\n"
+"  if (fin.x != 0u || fin.y != 0u) {\n"
+"    uint f0 = fin.x, f1 = fin.y, ff = f1 & 0xFFu;\n"
+"    R[1] = fc0; R[2] = fc1;\n"
+"    vec3 a = (ff & 0x40u) != 0u ? 1.0 - R[5].rgb : R[5].rgb;\n"
+"    vec3 b = (ff & 0x20u) != 0u ? 1.0 - R[12].rgb : R[12].rgb;\n"
+"    R[14] = vec4((ff & 0x80u) != 0u ? clamp(a + b, 0.0, 1.0) : a + b, 0.0);\n"
+"    vec3 E = read_rgb(f1 >> 24u), F = read_rgb(f1 >> 16u);\n"
+"    R[15] = vec4(E * F, 0.0);\n"
+"    vec3 A = read_rgb(f0 >> 24u), B = read_rgb(f0 >> 16u), C = read_rgb(f0 >> 8u), D = read_rgb(f0);\n"
+"    o = vec4(D + C * (1.0 - A) + B * A, read_alpha(f1 >> 8u));\n"
+"  } else {\n"
+"    o = R[12];\n"
+"  }\n"
+"  o = clamp(o, 0.0, 1.0);\n"
+"  return o;\n"
+"}\n"
+"void main() {\n"
+"#if WBUF == 1\n"
+"  gl_FragDepth = clamp((1.0 / max(v_rw, 1e-30) - wd.x) * wd.y, 0.0, 1.0);\n"
+/* The same for a vertex program run here (draw_program): w itself, through
+ * perspective-correct interpolation, which is exact at the vertices the GPU's
+ * clipper makes as well -- where the CPU path recomputes 1/w after its clip. */
+"#elif WBUF == 2\n"
+"  gl_FragDepth = clamp((v_wv - wd.x) * wd.y, 0.0, 1.0);\n"
+"#endif\n"
+"  vec4 c = ps();\n"
+"  if (!apass(c.a)) discard;\n"
+"  o_c = c;\n"
+"}\n";
+
+/* Colours and fog between a triangle's corners. Kept linear on the screen, a
+ * corner at the eye (w near 0, x in the tens of thousands of pixels, three
+ * times that on a large surface) leaves them to the GPU's clipper and the
+ * road's nearest triangle shows fog colour for a frame. Interpolated with the
+ * perspective, as texture coordinates are, they are exact at the clipped
+ * corners. RECOMP_GPUBE_PERSP_COLOR=0 keeps them linear. GLSL 4.10 wants the
+ * vertex and pixel shaders to agree on it, so prog_glsl's outputs carry the
+ * same CQ. */
+static int persp_color(void)
+{
+    const char *e = getenv("RECOMP_GPUBE_PERSP_COLOR");
+    return !(e && e[0] == '0');
+}
+
+static const char *cq_define(void)
+{
+    return persp_color() ? "#define CQ\n" : "#define CQ noperspective\n";
+}
+
+typedef struct {
+    uint32_t cw[8][4];
+    float    fac0[8][4], fac1[8][4];
+    uint32_t fin[4];
+    float    fc0[4], fc1[4];
+    float    fogc[4];
+    uint32_t stg[4];
+    float    tsc[4][4];
+} FullConsts;
+
+/* One shader from its pieces; 0 (logged) if it does not compile. */
+static GLuint shader(GLenum type, const char *const *parts, int n, const char *what)
+{
+    GLuint s = glCreateShader(type);
+    GLint ok = 0;
+
+    glShaderSource(s, n, parts, NULL);
+    glCompileShader(s);
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        static int shown;
+        char log[2048];
+        glGetShaderInfoLog(s, sizeof log, NULL, log);
+        if (shown++ < 8)
+            fprintf(stderr, "[GPUBE] shader %s: %s\n", what, log);
+        glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+
+/* Link vs and fs, then point the uniform blocks and samplers at their
+ * bindings and units: UC 0, UF 1, UP 2; t0 and tx2[] units 0-3, txc[] 4-7. */
+static GLuint link(GLuint vs, GLuint fs, const char *what)
+{
+    GLuint p, i;
+    GLint ok = 0, loc;
+    char n[16];
+
+    if (!vs || !fs)
+        return 0;
+    p = glCreateProgram();
+    glAttachShader(p, vs);
+    glAttachShader(p, fs);
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        static int shown;
+        char log[2048];
+        glGetProgramInfoLog(p, sizeof log, NULL, log);
+        if (shown++ < 8)
+            fprintf(stderr, "[GPUBE] link %s: %s\n", what, log);
+        glDeleteProgram(p);
+        return 0;
+    }
+    if ((i = glGetUniformBlockIndex(p, "UC")) != GL_INVALID_INDEX) glUniformBlockBinding(p, i, UB_C);
+    if ((i = glGetUniformBlockIndex(p, "UF")) != GL_INVALID_INDEX) glUniformBlockBinding(p, i, UB_F);
+    if ((i = glGetUniformBlockIndex(p, "UP")) != GL_INVALID_INDEX) glUniformBlockBinding(p, i, UB_P);
+    glUseProgram(p);
+    if ((loc = glGetUniformLocation(p, "t0")) >= 0) glUniform1i(loc, 0);
+    if ((loc = glGetUniformLocation(p, "rsrc")) >= 0) glUniform1i(loc, 0);
+    for (i = 0; i < 4; i++) {
+        snprintf(n, sizeof n, "tx2[%u]", i);
+        if ((loc = glGetUniformLocation(p, n)) >= 0) glUniform1i(loc, (GLint)i);
+        snprintf(n, sizeof n, "txc[%u]", i);
+        if ((loc = glGetUniformLocation(p, n)) >= 0) glUniform1i(loc, (GLint)(4 + i));
+    }
+    return p;
+}
+
+/* The full pixel shader, WBUF 0, 1 or 2. */
+static GLuint full_fs(int wbuf)
+{
+    char def[32];
+    const char *p[7] = { s_glsl_head, def, NULL, s_glsl_c, s_glsl_atest, s_glsl_f, s_glsl_full_fs };
+    snprintf(def, sizeof def, "#define WBUF %d\n", wbuf);
+    p[2] = cq_define();
+    return shader(GL_FRAGMENT_SHADER, p, 7, "full pixel");
+}
+
+static void be_fail(const char *why);
+
+static int device_up(void)
+{
+    static const char *const tex_def[4] = { "#define TEX 1\n#define WBUF 0\n",
+                                            "#define TEX 0\n#define WBUF 0\n",
+                                            "#define TEX 1\n#define WBUF 1\n",
+                                            "#define TEX 0\n#define WBUF 1\n" };
+    GLuint *simple[4] = { &s_p_tex, &s_p_col, &s_p_tex_w, &s_p_col_w };
+    GLuint vs, fvs;
+    GLint major = 0;
+    int j;
+
+    if (s_ready)
+        return 1;
+    if (s_failed)
+        return 0;
+    s_failed = 1;               /* until everything below has worked */
+    if (!nf_gl_init()) {
+        be_fail("no GL context");
+        return 0;
+    }
+    if (!gl_load()) {
+        be_fail("GL entry points missing");
+        return 0;
+    }
+    glGetIntegerv(GL_MAJOR_VERSION, &major);
+    fprintf(stderr, "[GPUBE] GL %s, %s\n", (const char *)glGetString(GL_VERSION),
+            (const char *)glGetString(GL_RENDERER));
+    if (major < 4) {
+        be_fail("GL below 4.1");
+        return 0;
+    }
+
+    {
+        const char *p[3] = { s_glsl_head, s_glsl_c, s_glsl_vs };
+        vs = shader(GL_VERTEX_SHADER, p, 3, "vs");
+    }
+    for (j = 0; j < 4; j++) {
+        const char *p[5] = { s_glsl_head, tex_def[j], s_glsl_c, s_glsl_atest, s_glsl_fs };
+        GLuint fs = shader(GL_FRAGMENT_SHADER, p, 5, "pixel");
+        *simple[j] = link(vs, fs, "simple");
+        if (fs) glDeleteShader(fs);
+    }
+    {
+        const char *p[4] = { s_glsl_head, cq_define(), s_glsl_c, s_glsl_full_vs };
+        fvs = shader(GL_VERTEX_SHADER, p, 4, "full vs");
+    }
+    s_fs_full = full_fs(0);
+    s_fs_full_w = full_fs(1);
+    s_fs_full_wv = full_fs(2);
+    s_p_full = link(fvs, s_fs_full, "full");
+    s_p_full_w = link(fvs, s_fs_full_w, "full W-buffer");
+    if (vs) glDeleteShader(vs);
+    if (fvs) glDeleteShader(fvs);
+
+    glGenVertexArrays(1, &s_vao);
+    glBindVertexArray(s_vao);
+    glGenFramebuffers(1, &s_fbo);
+    glGenFramebuffers(1, &s_rfbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, s_rfbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &s_ub_align);
+    if (s_ub_align < 16)
+        s_ub_align = 16;
+    /* D3D11's rasteriser state: no culling (as on the CPU rasteriser), no
+     * depth clip; and none of GL's extras: dithering, seams in cube maps. */
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_DITHER);
+    glEnable(GL_DEPTH_CLAMP);
+    glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+
+    /* A 16-bit surface is drawn in R5G6B5 where GL can draw into it (4.1 core
+     * lists it, an implementation may still refuse), else in RGBA8 and
+     * quantised on the way to guest memory. */
+    {
+        GLuint t;
+        glGenTextures(1, &t);
+        glActiveTexture(GL_TEXTURE0 + UNIT_SCRATCH);
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB565, 4, 4, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+        s_565 = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glDeleteTextures(1, &t);
+    }
+
+    if (!s_p_tex || !s_p_col || !s_p_full || !s_vao || !s_fbo || !s_rfbo) {
+        be_fail("shaders did not build");
+        return 0;
+    }
+    s_failed = 0;
+    s_ready = 1;
+    fprintf(stderr, "[GPUBE] GL back end up (16-bit surfaces in %s)\n",
+            s_565 ? "R5G6B5" : "RGBA8");
+    return 1;
+}
+
+/* ---- Bindings ----------------------------------------------------------- */
+
+/* What each texture unit holds, so a draw rebinds only what changed. A name
+ * that is deleted leaves every unit (tex_forget). */
+static GLuint s_unit_tex[16][2];        /* [unit][0 2D, 1 cube] */
+static GLuint s_unit_samp[16];
+static int    s_active = -1;
+
+static void tex_bind(int unit, GLenum target, GLuint t)
+{
+    int k = target == GL_TEXTURE_CUBE_MAP;
+    if (s_unit_tex[unit][k] == t && unit != UNIT_SCRATCH)
+        return;
+    if (s_active != unit) {
+        glActiveTexture(GL_TEXTURE0 + (GLenum)unit);
+        s_active = unit;
+    }
+    glBindTexture(target, t);
+    s_unit_tex[unit][k] = t;
+}
+
+static void samp_bind(int unit, GLuint smp)
+{
+    if (s_unit_samp[unit] == smp)
+        return;
+    glBindSampler((GLuint)unit, smp);
+    s_unit_samp[unit] = smp;
+}
+
+static void tex_forget(GLuint t)
+{
+    int u, k;
+    for (u = 0; u < 16; u++)
+        for (k = 0; k < 2; k++)
+            if (s_unit_tex[u][k] == t)
+                s_unit_tex[u][k] = 0;
+}
+
+/* The draw framebuffer's attachments; ~0 when unknown (after a delete). */
+static GLuint s_att_tex = ~0u, s_att_rb = ~0u;
+
+static void fbo_attach(GLuint tex, GLuint rb)
+{
+    if (tex != s_att_tex) {
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        s_att_tex = tex;
+    }
+    if (rb != s_att_rb) {
+        glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
+                                  GL_RENDERBUFFER, rb);
+        s_att_rb = rb;
+    }
+}
+
+/* Vertex attribute arrays enabled, as a mask of locations. */
+static uint32_t s_attr_on;
+
+static void attr_mask(uint32_t m)
+{
+    uint32_t i, d = m ^ s_attr_on;
+    for (i = 0; d; i++, d >>= 1)
+        if (d & 1) {
+            if ((m >> i) & 1) glEnableVertexAttribArray(i);
+            else              glDisableVertexAttribArray(i);
+        }
+    s_attr_on = m;
+}
+
+static void attr(GLuint loc, GLint n, GLenum type, GLboolean norm, GLsizei stride, uint32_t off)
+{
+    glVertexAttribPointer(loc, n, type, norm, stride, (const void *)(uintptr_t)off);
+}
+
+/* The two near planes of draw_program, as clip distances; on only for its
+ * shaders, which are the only ones that write them. */
+static void clip_dist(int on)
+{
+    static int cur = -1;
+    if (cur == on)
+        return;
+    if (on) { glEnable(GL_CLIP_DISTANCE0); glEnable(GL_CLIP_DISTANCE1); }
+    else    { glDisable(GL_CLIP_DISTANCE0); glDisable(GL_CLIP_DISTANCE1); }
+    cur = on;
+}
+
+/* ---- Streaming buffers -------------------------------------------------- */
+
+/* Append data to a buffer and say where it starts. Each draw used to map the
+ * whole buffer with DISCARD, hundreds of times a frame; the driver keeps only
+ * so many renamed copies of a buffer, and past that it waits for the GPU --
+ * that wait was a fifth of this thread's time in the driving missions (D3D11
+ * file, vb_put). Appending unsynchronised never touches what a queued draw
+ * still reads, and the buffer is orphaned only when it is full. The vertices,
+ * indices and uniform blocks each have one. */
+typedef struct {
+    GLenum   target;
+    GLuint   buf;
+    uint32_t size, pos;
+    uint32_t gen;               /* bumped when orphaned */
+} Ring;
+
+static Ring s_vb = { GL_ARRAY_BUFFER, 0, 0, 0, 0 };
+static Ring s_ib = { GL_ELEMENT_ARRAY_BUFFER, 0, 0, 0, 0 };
+static Ring s_ub = { GL_UNIFORM_BUFFER, 0, 0, 0, 0 };
+
+static int ring_put(Ring *r, const void *src, uint32_t bytes, uint32_t align, uint32_t *off)
+{
+    GLbitfield acc = GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT;
+    uint32_t pos = (r->pos + align - 1) / align * align;
+    void *p;
+
+    if (!r->buf)
+        glGenBuffers(1, &r->buf);
+    glBindBuffer(r->target, r->buf);
+    if (bytes > r->size) {
+        r->size = bytes < (8u << 20) ? (8u << 20) : bytes * 2;
+        glBufferData(r->target, r->size, NULL, GL_STREAM_DRAW);
+        pos = r->size;          /* new storage: map it as a fresh buffer */
+    }
+    if (pos + bytes > r->size) {
+        pos = 0;
+        acc = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
+        r->gen++;
+    }
+    p = glMapBufferRange(r->target, pos, bytes, acc);
+    if (!p)
+        return 0;
+    memcpy(p, src, bytes);
+    glUnmapBuffer(r->target);
+    *off = pos;
+    r->pos = pos + bytes;
+    return 1;
+}
+
+/* A uniform block's data, bound to `binding`. */
+static int ub_put(GLuint binding, const void *data, uint32_t bytes)
+{
+    uint32_t off;
+    if (!ring_put(&s_ub, data, bytes, (uint32_t)s_ub_align, &off))
+        return 0;
+    glBindBufferRange(GL_UNIFORM_BUFFER, binding, s_ub.buf, off, bytes);
+    return 1;
+}
+
+/* ---- Colour surfaces ---------------------------------------------------- */
+
+typedef struct {
+    uint32_t va, pitch, bpp, w, h;
+    GLuint tex;
+    GLuint pbo;                 /* the copy on its way to guest memory (rt_queue) */
+    int dirty;                  /* GPU holds drawing guest memory lacks */
+    int pending;                /* ... copied to the pbo, not to guest memory yet */
+    uint32_t frame;             /* s_frame it was last made current in */
+    int drawn;                  /* drawn into since the last flip (shadow) */
+    int fresh;                  /* created, not read in from guest memory yet */
+    int swz;                    /* guest memory holds it swizzled (rt_swz_copy) */
+    uint32_t last_use;
+    GLuint relay;               /* rt_relayout_gpu's target, same size and format */
+} Rt;
+
+typedef struct {
+    uint32_t va, w, h;
+    GLuint rb;
+    int fresh;                  /* not cleared yet: cleared on first attach */
+    uint32_t last_use;
+} Ds;
+
+#define MAX_RT 16
+#define MAX_DS 8
+static Rt  s_rt[MAX_RT];
+static Ds  s_ds[MAX_DS];
+static Rt *s_cur_rt;
+static Ds *s_cur_ds;
+static uint32_t s_use;
+
+static void tex_invalidate_range(uint32_t va, uint32_t bytes);
+static int guest_range_ok(uint32_t va, uint32_t bytes);
+
+/* Shadow mode: after the first frame that differs, every clear and draw of the
+ * next frame is logged with its inputs, so a difference can be traced to it. */
+static int s_log_draws;
+static uint32_t s_log_seq;
+
+/* Bytes the surface covers in guest memory. */
+static uint32_t rt_bytes(const Rt *r)
+{
+    return r->swz ? r->w * r->h * r->bpp : r->pitch * r->h;
+}
+
+/* A surface's format, for the texture and for every transfer: B8G8R8A8 as
+ * the D3D11 file draws it, guest memory's A8R8G8B8 / X8R8G8B8 bytes; R5G6B5
+ * likewise. */
+static GLenum rt_ifmt(uint32_t bpp) { return bpp == 4 ? GL_RGBA8 : s_565 ? GL_RGB565 : GL_RGBA8; }
+static GLenum rt_fmt(uint32_t bpp)  { return bpp == 4 ? GL_BGRA : GL_RGB; }
+static GLenum rt_type(uint32_t bpp) { return bpp == 4 ? GL_UNSIGNED_BYTE : GL_UNSIGNED_SHORT_5_6_5; }
+
+static GLuint rt_new_tex(uint32_t w, uint32_t h, uint32_t bpp)
+{
+    GLuint t;
+    glGenTextures(1, &t);
+    tex_bind(UNIT_SCRATCH, GL_TEXTURE_2D, t);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    glTexImage2D(GL_TEXTURE_2D, 0, (GLint)rt_ifmt(bpp), (GLsizei)w, (GLsizei)h, 0,
+                 rt_fmt(bpp), rt_type(bpp), NULL);
+    return t;
+}
+
+static void rt_read_fbo(GLuint tex)
+{
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+}
+
+/* A swizzled surface (Nv2aSurface.swizzled, render-to-texture) is drawn
+ * row-major on the GPU and swizzled at the guest-memory boundary, with the
+ * masks the rasteriser and the texture sampler use (d3d8_swizzle.h): pixel
+ * (x, y) at element deposit(x, mask_x) | deposit(y, mask_y). Copies between
+ * guest memory and a row-major image `lin` of lin_pitch bytes per row. */
+static uint32_t s_rxo[4096], s_ryo[4096];
+
+static void rt_swz_copy(const Rt *r, uint8_t *lin, uint32_t lin_pitch, int to_guest)
+{
+    uint8_t *g = GUEST(r->va);
+    uint32_t mx, my, x, y;
+
+    xbox_swizzle_masks(r->w, r->h, &mx, &my);
+    for (x = 0; x < r->w; x++) s_rxo[x] = swizzle_deposit(x, mx);
+    for (y = 0; y < r->h; y++) s_ryo[y] = swizzle_deposit(y, my);
+    for (y = 0; y < r->h; y++) {
+        uint8_t *row = lin + (size_t)y * lin_pitch;
+        for (x = 0; x < r->w; x++) {
+            uint8_t *gp = g + (size_t)(s_rxo[x] | s_ryo[y]) * r->bpp;
+            if (to_guest)
+                memcpy(gp, row + (size_t)x * r->bpp, r->bpp);
+            else
+                memcpy(row + (size_t)x * r->bpp, gp, r->bpp);
+        }
+    }
+}
+
+/* Reorder a row-major w x h image between swizzled and row-major order:
+ * to_swz moves pixel (x, y) to element deposit(x) | deposit(y), else back. */
+static void swz_permute(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h,
+                        uint32_t bpp, int to_swz)
+{
+    uint32_t mx, my, x, y;
+
+    xbox_swizzle_masks(w, h, &mx, &my);
+    for (x = 0; x < w; x++) s_rxo[x] = swizzle_deposit(x, mx);
+    for (y = 0; y < h; y++) s_ryo[y] = swizzle_deposit(y, my);
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++) {
+            size_t lin = ((size_t)y * w + x) * bpp;
+            size_t swz = (size_t)(s_rxo[x] | s_ryo[y]) * bpp;
+            memcpy(dst + (to_swz ? swz : lin), src + (to_swz ? lin : swz), bpp);
+        }
+}
+
+/* The same memory addressed in the other layout. Nightfire clears its 256x256
+ * reflection maps while SURFACE_FORMAT still says linear and then draws them
+ * swizzled; the CPU rasteriser writes both into the one memory, so this keeps
+ * one surface per address and moves its pixels to where the new layout finds
+ * them -- read as the old layout, written as the new. Only when a row is
+ * w * bpp bytes in both, so the two cover the same bytes. */
+static void rt_complete(Rt *r);
+
+/* The same reordering on the GPU, swz_permute as a pixel shader: target pixel
+ * (x, y) of the new layout reads the old image at the pixel that holds the
+ * same bytes. Exact for either format (a UNORM value read and written back is
+ * the value). The CPU way read the surface back and waited for the GPU each
+ * time; Nightfire changes the layout of its reflection maps several times a
+ * frame (cleared linear, drawn swizzled), and those waits were a fifth of the
+ * GPU thread's time in the driving missions. RECOMP_GPUBE_GPU_RELAYOUT=0 keeps
+ * the CPU way; RECOMP_GPUBE_RELAYOUT_CHECK=1 does both for the first 64 and
+ * reports any pixel that differs. */
+static const char s_relayout_vs[] =
+    "void main() {\n"
+    "    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
+    "    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+    "}\n";
+static const char s_relayout_fs[] =
+    "uniform uvec4 rp;      /* w, h, mask x, mask y */\n"
+    "uniform uint rswz;\n"
+    "uniform sampler2D rsrc;\n"
+    "layout(location = 0) out vec4 o_c;\n"
+    "uint pdep(uint v, uint m) {\n"
+    "    uint r = 0u, bit = 1u;\n"
+    "    while (m != 0u) { uint low = m & (~m + 1u); if ((v & bit) != 0u) r |= low;\n"
+    "                      m &= m - 1u; bit <<= 1u; }\n"
+    "    return r;\n"
+    "}\n"
+    "uint pext(uint e, uint m) {\n"
+    "    uint r = 0u, bit = 1u;\n"
+    "    while (m != 0u) { uint low = m & (~m + 1u); if ((e & low) != 0u) r |= bit;\n"
+    "                      m &= m - 1u; bit <<= 1u; }\n"
+    "    return r;\n"
+    "}\n"
+    "void main() {\n"
+    "    uint x = uint(gl_FragCoord.x), y = uint(gl_FragCoord.y);\n"
+    "    uvec2 s;\n"
+    "    if (rswz != 0u) { uint e = pdep(x, rp.z) | pdep(y, rp.w); s = uvec2(e % rp.x, e / rp.x); }\n"
+    "    else            { uint e = y * rp.x + x; s = uvec2(pext(e, rp.z), pext(e, rp.w)); }\n"
+    "    o_c = texelFetch(rsrc, ivec2(s), 0);\n"
+    "}\n";
+
+static GLuint s_relay_prog;
+static GLint  s_relay_rp, s_relay_swz;
+static int    s_relay_ok = -1;   /* -1 not tried, 0 off/failed, 1 ready */
+
+static int relayout_gpu_ready(void)
+{
+    const char *e;
+
+    if (s_relay_ok >= 0)
+        return s_relay_ok;
+    s_relay_ok = 0;
+    e = getenv("RECOMP_GPUBE_GPU_RELAYOUT");
+    if (e && e[0] == '0')
+        return 0;
+    {
+        const char *pv[2] = { s_glsl_head, s_relayout_vs };
+        const char *pf[2] = { s_glsl_head, s_relayout_fs };
+        GLuint vs = shader(GL_VERTEX_SHADER, pv, 2, "relayout vs");
+        GLuint fs = shader(GL_FRAGMENT_SHADER, pf, 2, "relayout");
+        s_relay_prog = link(vs, fs, "relayout");
+        if (vs) glDeleteShader(vs);
+        if (fs) glDeleteShader(fs);
+    }
+    if (s_relay_prog) {
+        s_relay_rp = glGetUniformLocation(s_relay_prog, "rp");
+        s_relay_swz = glGetUniformLocation(s_relay_prog, "rswz");
+        s_relay_ok = 1;
+    }
+    fprintf(stderr, "[GPUBE] surface relayout on the %s\n", s_relay_ok ? "GPU" : "CPU");
+    return s_relay_ok;
+}
+
+/* rt_relayout without the round trip through the CPU; 0 if it cannot. */
+static int rt_relayout_gpu(Rt *r, int swz)
+{
+    uint32_t mx, my;
+
+    if (!relayout_gpu_ready())
+        return 0;
+    if (!r->relay)
+        r->relay = rt_new_tex(r->w, r->h, r->bpp);
+
+    /* A copy queued for memory holds the old layout, which memory would now
+     * read wrongly; the surface itself holds the same bytes in the new one,
+     * so it is what goes to memory, later, like any drawing. Not when bind is
+     * about to read the surface in from memory (first use this frame): then
+     * memory has to hold it now, as on the CPU way. */
+    if (r->pending && r->frame != s_frame)
+        rt_complete(r);
+    if (r->pending) {
+        r->pending = 0;
+        r->dirty = 1;
+    }
+
+    xbox_swizzle_masks(r->w, r->h, &mx, &my);
+    glUseProgram(s_relay_prog);
+    glUniform4ui(s_relay_rp, r->w, r->h, mx, my);
+    glUniform1ui(s_relay_swz, (GLuint)swz);
+    fbo_attach(r->relay, 0);
+    glViewport(0, 0, (GLsizei)r->w, (GLsizei)r->h);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    clip_dist(0);
+    attr_mask(0);
+    tex_bind(0, GL_TEXTURE_2D, r->tex);
+    samp_bind(0, 0);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    /* The new layout becomes the surface; the old texture is the next
+     * relayout's target. */
+    {
+        GLuint t = r->tex;
+        r->tex = r->relay;
+        r->relay = t;
+    }
+
+    /* Every draw sets its own program and states; the target and viewport
+     * are bind's, which may be under way, so they are put back. */
+    fbo_attach(s_cur_rt ? s_cur_rt->tex : 0, s_cur_ds ? s_cur_ds->rb : 0);
+    if (s_cur_rt)
+        glViewport(0, 0, (GLsizei)s_cur_rt->w, (GLsizei)s_cur_rt->h);
+    r->swz = swz;
+    return 1;
+}
+
+/* The surface's pixels, row-major, read back from the GPU (blocking). */
+static int rt_read(Rt *r, uint8_t *out)
+{
+    rt_read_fbo(r->tex);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glReadPixels(0, 0, (GLsizei)r->w, (GLsizei)r->h, rt_fmt(r->bpp), rt_type(r->bpp), out);
+    return 1;
+}
+
+static void rt_upload_lin(Rt *r, const void *px, uint32_t row_px)
+{
+    tex_bind(UNIT_SCRATCH, GL_TEXTURE_2D, r->tex);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)row_px);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)r->w, (GLsizei)r->h,
+                    rt_fmt(r->bpp), rt_type(r->bpp), px);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+}
+
+static void rt_relayout(Rt *r, int swz)
+{
+    size_t n = (size_t)r->w * r->h * r->bpp;
+    uint8_t *cur, *nxt;
+
+    {
+        static int check = -1, checked, bad;
+        if (check < 0) {
+            const char *e = getenv("RECOMP_GPUBE_RELAYOUT_CHECK");
+            check = e && e[0] && e[0] != '0';
+        }
+        if (check && checked < 64 && relayout_gpu_ready()) {
+            /* Both ways on the same pixels; a copy queued for memory is
+             * completed first, as the CPU way does. */
+            uint8_t *before = (uint8_t *)malloc(n), *want = (uint8_t *)malloc(n),
+                    *got = (uint8_t *)malloc(n);
+            size_t i, diff = 0;
+            rt_complete(r);
+            if (before && want && got && rt_read(r, before)) {
+                swz_permute(before, want, r->w, r->h, r->bpp, !swz);
+                if (rt_relayout_gpu(r, swz) && rt_read(r, got)) {
+                    for (i = 0; i < n; i += r->bpp)
+                        if (memcmp(want + i, got + i, r->bpp))
+                            diff++;
+                    checked++;
+                    if (diff)
+                        bad++;
+                    fprintf(stderr, "[GPUBE-RELAYOUT] %08X %ux%u %ubpp -> %s: %zu pixels "
+                                    "differ (%d of %d checks bad)\n", r->va, r->w, r->h,
+                            r->bpp * 8, swz ? "swizzled" : "linear", diff, bad, checked);
+                    free(before); free(want); free(got);
+                    return;
+                }
+            }
+            free(before); free(want); free(got);
+        }
+    }
+    if (rt_relayout_gpu(r, swz))
+        return;
+
+    cur = (uint8_t *)malloc(n);
+    nxt = (uint8_t *)malloc(n);
+    rt_complete(r);             /* lands in memory in the old layout */
+    r->swz = swz;
+    if (!cur || !nxt) {
+        free(cur); free(nxt);
+        return;
+    }
+    if (rt_read(r, cur)) {
+        /* What memory holds under the old layout, then read under the new:
+         * old swizzled -> memory is swz(cur) -> new linear reads it as is;
+         * old linear -> memory is cur -> new swizzled reads unswz(cur). */
+        swz_permute(cur, nxt, r->w, r->h, r->bpp, !swz);
+        rt_upload_lin(r, nxt, r->w);
+    }
+    free(cur);
+    free(nxt);
+}
+
+/* Writing a surface back to guest memory is two steps: a copy into its pixel
+ * buffer, which the GPU makes in its own time, and reading that copy out,
+ * which waits for the GPU to get there. Leaving a surface used to do both at
+ * once -- eight times a frame in the driving missions, which render to
+ * texture -- and each wait held this thread until the GPU had caught up,
+ * ~3.5 ms a frame. Leaving a surface now only queues the copy (rt_queue); the
+ * copies are read out (rt_complete) where guest memory has to hold them: at
+ * the flip, before a semaphore release (be_sync), and when a texture reads the
+ * surface's memory and cannot sample the surface itself (tex_get). */
+static void rt_queue(Rt *r)
+{
+    uint32_t bytes = r->w * r->h * r->bpp;
+
+    if (!r->dirty)
+        return;
+    /* Shadow mode: guest memory holds the CPU rasteriser's frame, the one
+     * being compared against. Never write over it. */
+    if (nv2a_backend_shadow()) {
+        r->dirty = 0;
+        return;
+    }
+    if (!r->pbo) {
+        glGenBuffers(1, &r->pbo);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, r->pbo);
+        glBufferData(GL_PIXEL_PACK_BUFFER, bytes, NULL, GL_STREAM_READ);
+    } else {
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, r->pbo);
+    }
+    rt_read_fbo(r->tex);
+    glReadPixels(0, 0, (GLsizei)r->w, (GLsizei)r->h, rt_fmt(r->bpp), rt_type(r->bpp), NULL);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    r->dirty = 0;
+    r->pending = 1;
+}
+
+static void rt_complete(Rt *r)
+{
+    const uint8_t *p;
+    uint32_t y, row = r->w * r->bpp;
+
+    if (!r->pending)
+        return;
+    r->pending = 0;
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, r->pbo);
+    p = (const uint8_t *)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, row * r->h, GL_MAP_READ_BIT);
+    if (!p) {
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        return;
+    }
+    if (r->swz)
+        rt_swz_copy(r, (uint8_t *)p, row, 1);
+    else
+        for (y = 0; y < r->h; y++)
+            memcpy(GUEST(r->va + y * r->pitch), p + (size_t)y * row, row);
+    glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    tex_invalidate_range(r->va, rt_bytes(r));
+}
+
+static void rt_download(Rt *r)
+{
+    rt_queue(r);
+    rt_complete(r);
+}
+
+/* Every queued copy, out to guest memory. */
+static void rt_complete_all(void)
+{
+    uint32_t i;
+    for (i = 0; i < MAX_RT; i++)
+        if (s_rt[i].tex)
+            rt_complete(&s_rt[i]);
+}
+
+static void rt_upload(Rt *r)
+{
+    if (r->swz) {
+        uint8_t *lin = (uint8_t *)malloc((size_t)r->w * r->h * r->bpp);
+        if (!lin)
+            return;
+        rt_swz_copy(r, lin, r->w * r->bpp, 0);
+        rt_upload_lin(r, lin, r->w);
+        free(lin);
+        return;
+    }
+    rt_upload_lin(r, GUEST(r->va), r->pitch / r->bpp);
+}
+
+static void rt_free(Rt *r)
+{
+    if (r->tex) { tex_forget(r->tex); glDeleteTextures(1, &r->tex); }
+    if (r->relay) { tex_forget(r->relay); glDeleteTextures(1, &r->relay); }
+    if (r->pbo) glDeleteBuffers(1, &r->pbo);
+    s_att_tex = ~0u;
+    memset(r, 0, sizeof *r);
+}
+
+static Rt *rt_get(const Nv2aSurface *s)
+{
+    Rt *r, *victim = &s_rt[0];
+    uint32_t w, h, pitch, i;
+    int swz = SURF_SWZ(s);
+
+    if (s->bytes_per_pixel != 4 && s->bytes_per_pixel != 2)
+        return NULL;
+    /* A swizzled surface's size is the format's power-of-two square, not
+     * pitch / bpp. */
+    w = swz ? SURF_SWZ_W(s) : s->pitch / s->bytes_per_pixel;
+    h = swz ? SURF_SWZ_H(s) : s->height;
+    pitch = swz ? w * s->bytes_per_pixel : s->pitch;
+    if (!w || w > 4096 || !h || h > 4096)
+        return NULL;
+    if (!guest_range_ok(s->color_va, pitch * h))     /* see guest_range_ok */
+        return NULL;
+    for (i = 0; i < MAX_RT; i++) {
+        r = &s_rt[i];
+        if (r->tex && r->va == s->color_va && r->pitch == pitch
+                && r->bpp == s->bytes_per_pixel && r->h == h && r->swz == swz)
+            return r;
+        /* The same bytes in the other layout (rt_relayout). */
+        if (r->tex && r->va == s->color_va && r->bpp == s->bytes_per_pixel
+                && r->w == w && r->h == h && r->swz != swz
+                && r->pitch == w * r->bpp && pitch == w * r->bpp) {
+            rt_relayout(r, swz);
+            return r;
+        }
+        if (!r->tex || r->last_use < victim->last_use)
+            victim = r;
+    }
+    r = victim;
+    if (r->tex) {
+        if (r == s_cur_rt)
+            s_cur_rt = NULL;
+        rt_download(r);
+        rt_free(r);
+    }
+    r->tex = rt_new_tex(w, h, s->bytes_per_pixel);
+    if (!r->tex)
+        return NULL;
+    r->va = s->color_va;
+    r->pitch = pitch;
+    r->bpp = s->bytes_per_pixel;
+    r->w = w;
+    r->h = h;
+    r->swz = swz;
+    r->fresh = 1;
+    r->frame = s_frame - 1;     /* not current this frame */
+    fprintf(stderr, "[GPUBE] surface %08X..%08X %ux%u %ubpp%s\n", r->va,
+            r->va + rt_bytes(r), r->w, r->h, r->bpp * 8, swz ? " swizzled" : "");
+    return r;
+}
+
+static Ds *ds_get(uint32_t va, uint32_t w, uint32_t h)
+{
+    Ds *d, *victim = &s_ds[0];
+    uint32_t i;
+
+    for (i = 0; i < MAX_DS; i++) {
+        d = &s_ds[i];
+        if (d->rb && d->va == va && d->w == w && d->h == h)
+            return d;
+        if (!d->rb || d->last_use < victim->last_use)
+            victim = d;
+    }
+    d = victim;
+    if (d->rb) {
+        glDeleteRenderbuffers(1, &d->rb);
+        s_att_rb = ~0u;
+    }
+    memset(d, 0, sizeof *d);
+    if (d == s_cur_ds)
+        s_cur_ds = NULL;
+    glGenRenderbuffers(1, &d->rb);
+    glBindRenderbuffer(GL_RENDERBUFFER, d->rb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, (GLsizei)w, (GLsizei)h);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    d->va = va;
+    d->w = w;
+    d->h = h;
+    d->fresh = 1;
+    return d;
+}
+
+/* Make s (and its depth surface) the current target. Leaving a surface writes
+ * it back (queued, rt_queue); arriving at one reads it in, the first time in a
+ * frame. Coming back to it later in the frame, the surface already holds what
+ * memory would -- its own drawing, whose copy may not have reached memory. */
+static int bind(const Nv2aSurface *s, const Nv2aRenderState *rs)
+{
+    Rt *r = rt_get(s);
+    Ds *d = NULL;
+
+    if (!r)
+        return 0;
+    if (rs && rs->zeta_va)
+        d = ds_get(rs->zeta_va, r->w, r->h);
+    if (r != s_cur_rt) {
+        if (s_cur_rt)
+            rt_queue(s_cur_rt);
+        /* Shadow mode keeps the surface's own drawing from frame to frame
+         * instead of reading the rasteriser's back in, so the comparison sees
+         * this back end's frame and nothing of the other one. */
+        if (nv2a_backend_shadow() ? r->fresh : r->frame != s_frame) {
+            rt_complete(r);     /* memory first, should a copy be queued */
+            rt_upload(r);
+        }
+        r->fresh = 0;
+        r->frame = s_frame;
+        s_cur_rt = r;
+    }
+    r->last_use = ++s_use;
+    if (d)
+        d->last_use = s_use;
+    s_cur_ds = d;
+    fbo_attach(r->tex, d ? d->rb : 0);
+    if (d && d->fresh) {
+        /* A fresh depth buffer reads as far, like a cleared one. */
+        glDisable(GL_SCISSOR_TEST);
+        glDepthMask(GL_TRUE);
+        glStencilMask(0xFF);
+        glClearBufferfi(GL_DEPTH_STENCIL, 0, 1.0f, 0);
+        d->fresh = 0;
+    }
+    glViewport(0, 0, (GLsizei)r->w, (GLsizei)r->h);
+    return 1;
+}
+
+/* ---- Textures ----------------------------------------------------------- */
+
+typedef struct {
+    uint32_t off, w, h, pitch, color, palette, cube, levels;
+    uint64_t hash;
+    uint32_t checked_frame, last_use;
+    GLuint tex;
+} TexE;
+
+#define MAX_TEX 512
+static TexE s_tex[MAX_TEX];
+static uint32_t *s_decode;
+static size_t s_decode_n;
+
+/* RECOMP_GPUBE_TEXSTATS=1: every 100 flips, which textures were decoded again
+ * and why -- new to the cache, or changed in guest memory -- and what the
+ * decoding cost. For finding what keeps the NV2A thread in the texture
+ * decoder; changes nothing that is drawn. */
+typedef struct { uint32_t off, w, h, color, levels, fresh, changed; double ms; } TexStat;
+static uint32_t tex_levels(const Nv2aTexture *t);
+#define MAX_TEXSTAT 128
+static TexStat s_texstat[MAX_TEXSTAT];
+static int s_texstat_n, s_texstat_on = -1;
+static uint32_t s_texstat_lookups, s_texstat_hashes, s_texstat_flips;
+static double s_texstat_hash_ms;
+
+static int texstat_on(void)
+{
+    if (s_texstat_on < 0)
+        s_texstat_on = getenv("RECOMP_GPUBE_TEXSTATS") != NULL;
+    return s_texstat_on;
+}
+
+static double texstat_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static void texstat_note(const Nv2aTexture *t, int fresh, double ms)
+{
+    int i;
+    for (i = 0; i < s_texstat_n; i++)
+        if (s_texstat[i].off == t->offset && s_texstat[i].w == t->width
+                && s_texstat[i].h == t->height && s_texstat[i].color == t->color)
+            break;
+    if (i == s_texstat_n) {
+        if (s_texstat_n == MAX_TEXSTAT)
+            return;
+        memset(&s_texstat[i], 0, sizeof s_texstat[i]);
+        s_texstat[i].off = t->offset; s_texstat[i].w = t->width;
+        s_texstat[i].h = t->height; s_texstat[i].color = t->color;
+        s_texstat[i].levels = tex_levels(t);
+        s_texstat_n++;
+    }
+    if (fresh) s_texstat[i].fresh++; else s_texstat[i].changed++;
+    s_texstat[i].ms += ms;
+}
+
+static int texstat_by_ms(const void *a, const void *b)
+{
+    double d = ((const TexStat *)b)->ms - ((const TexStat *)a)->ms;
+    return d > 0 ? 1 : d < 0 ? -1 : 0;
+}
+
+static void texstat_report(void)
+{
+    double total = 0;
+    uint32_t n = 0, mipped = 0;
+    int i;
+
+    if (++s_texstat_flips < 100)
+        return;
+    for (i = 0; i < s_texstat_n; i++) {
+        total += s_texstat[i].ms;
+        n += s_texstat[i].fresh + s_texstat[i].changed;
+        mipped += s_texstat[i].levels > 1;
+    }
+    qsort(s_texstat, (size_t)s_texstat_n, sizeof s_texstat[0], texstat_by_ms);
+    fprintf(stderr, "[GPUBE-TEX] %u flips: %u lookups, %u hashed (%.1f ms), %u decoded "
+                    "(%.1f ms, %.2f ms/flip), %d distinct, %u with mip levels\n",
+            s_texstat_flips, s_texstat_lookups, s_texstat_hashes, s_texstat_hash_ms,
+            n, total, total / s_texstat_flips, s_texstat_n, mipped);
+    for (i = 0; i < s_texstat_n && i < 12; i++)
+        fprintf(stderr, "[GPUBE-TEX]   %08X %4ux%-4u fmt %02X  mips %2u  new %3u  changed %3u"
+                        "  %7.1f ms\n",
+                s_texstat[i].off, s_texstat[i].w, s_texstat[i].h, s_texstat[i].color,
+                s_texstat[i].levels, s_texstat[i].fresh, s_texstat[i].changed, s_texstat[i].ms);
+    fflush(stderr);
+    s_texstat_n = 0;
+    s_texstat_flips = s_texstat_lookups = s_texstat_hashes = 0;
+    s_texstat_hash_ms = 0;
+}
+
+static void tex_invalidate_range(uint32_t va, uint32_t bytes)
+{
+    uint32_t i;
+    for (i = 0; i < MAX_TEX; i++)
+        if (s_tex[i].tex && s_tex[i].off >= va && s_tex[i].off < va + bytes)
+            s_tex[i].hash = 0, s_tex[i].checked_frame = 0;
+}
+
+static uint32_t texel_bytes(uint32_t fmt)
+{
+    switch (fmt) {
+    case 0x00: case 0x01: case 0x0B: case 0x13: case 0x19: case 0x1F:
+        return 1;
+    case 0x02: case 0x03: case 0x04: case 0x05: case 0x10: case 0x11:
+    case 0x1C: case 0x1D:
+        return 2;
+    default:
+        return 4;
+    }
+}
+
+/* Swizzled and compressed textures take their size from the format and are
+ * addressed in [0,1]; linear ones have a pitch and are addressed in texels.
+ * Decided by the format, as the CPU rasteriser does (tex_size_from_format in
+ * rc_texel), not by pitch: the pitch register keeps whatever the last linear
+ * texture set, so a swizzled font page drawn after a 640-wide linear
+ * background arrives with pitch 1280 -- and was scaled as if linear, every
+ * glyph sampling a single texel. */
+static int tex_normalized(const Nv2aTexture *t)
+{
+    return d3d8_format_is_swizzled(t->color) || d3d8_format_dxt_block_bytes(t->color);
+}
+
+/* The pitch that means something: 0 for a swizzled or compressed texture. */
+static uint32_t tex_pitch(const Nv2aTexture *t)
+{
+    return tex_normalized(t) ? 0 : t->pitch;
+}
+
+/* Bytes of a w x h level of a swizzled or compressed texture. */
+static uint32_t level_bytes(uint32_t color, uint32_t w, uint32_t h)
+{
+    if (color == 0x0C)                                      /* DXT1 */
+        return ((w + 3) / 4) * ((h + 3) / 4) * 8;
+    if (color == 0x0E || color == 0x0F)                     /* DXT3/5 */
+        return ((w + 3) / 4) * ((h + 3) / 4) * 16;
+    return w * h * texel_bytes(color);
+}
+
+/* Bytes of level 0 in guest memory. */
+static uint32_t tex_bytes(const Nv2aTexture *t)
+{
+    if (tex_pitch(t))
+        return t->pitch * t->height;
+    return level_bytes(t->color, t->width, t->height);
+}
+
+/* RECOMP_GPUBE_MIPMAPS=0: level 0 only, sampled with one filter for
+ * minifying and magnifying, as before the mip chain was uploaded. */
+static int mips_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_GPUBE_MIPMAPS");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+static uint32_t mip_dim(uint32_t d, uint32_t level)
+{
+    return (d >> level) ? (d >> level) : 1;
+}
+
+/* Levels to upload: the format's MIPMAP_LEVELS for a swizzled or compressed
+ * texture (each level swizzled on its own, packed after the one before, as
+ * the cube face stride counts them), capped at a full chain. A linear
+ * texture has level 0 only. Without the chain every distant floor and wall
+ * sampled its full-size level: grainy, and shimmering as the camera moved,
+ * where the console filters the title's own smaller levels. */
+static uint32_t tex_levels(const Nv2aTexture *t)
+{
+    uint32_t n = 1, m = t->width > t->height ? t->width : t->height;
+    if (!mips_on() || !tex_normalized(t) || t->levels <= 1)
+        return 1;
+    while ((m >> n) && n < t->levels)
+        n++;
+    return n;
+}
+
+/* Bytes of every uploaded level, for the range and change checks. */
+static uint32_t tex_bytes_all(const Nv2aTexture *t)
+{
+    uint32_t l, n = tex_levels(t), bytes = 0;
+    if (n == 1)
+        return tex_bytes(t);
+    for (l = 0; l < n; l++)
+        bytes += level_bytes(t->color, mip_dim(t->width, l), mip_dim(t->height, l));
+    return bytes;
+}
+
+/* FNV-1a over the texture's bytes; past 256 KB, over 8192 evenly spaced
+ * 8-byte words, which catches a re-upload without reading every byte. */
+static uint64_t hash_bytes(uint64_t h, uint32_t va, uint32_t bytes)
+{
+    const uint8_t *p = GUEST(va);
+    uint32_t n = bytes / 8, step = n > 32768 ? n / 8192 : 1, i;
+
+    for (i = 0; i < n; i += step) {
+        uint64_t v;
+        memcpy(&v, p + (size_t)i * 8, 8);
+        h = (h ^ v) * 1099511628211ull;
+    }
+    return h;
+}
+
+static uint64_t tex_hash(const Nv2aTexture *t, uint32_t face_stride)
+{
+    uint64_t h = 1469598103934665603ull;
+    uint32_t f, faces = t->cube ? 6 : 1;
+
+    for (f = 0; f < faces; f++)
+        h = hash_bytes(h, t->offset + f * face_stride, tex_bytes_all(t));
+    if (t->palette)
+        h = hash_bytes(h, t->palette, 1024);
+    return h ? h : 1;
+}
+
+/* Whole-texture decode for the common formats.
+ *
+ * nv2a_backend_decode_texture goes through the CPU rasteriser's sampler once
+ * per texel -- border, wrap, format and a bit-by-bit swizzle deposit for each
+ * one. In Driving, where a dozen textures are rewritten every frame (render
+ * targets, the 2x-wide back buffer), that was 44 ms a frame on the NV2A
+ * thread the title waits on.
+ *
+ * This produces the same texels from the same helpers (d3d8_swizzle.h, which
+ * the sampler uses): the swizzle offset is deposit(x, mask_x) | deposit(y,
+ * mask_y), so it is two small tables per texture instead of a loop per texel,
+ * and the channel expansions are tables of d3d8_expand_channel. Formats not
+ * listed here still go through the sampler. RECOMP_GPUBE_TEXCHECK=1 decodes
+ * every texture both ways and reports any texel that differs.
+ *
+ * Returns 1 decoded, 0 not handled here, -1 the sampler would fail too (a
+ * palette format without a palette). */
+static uint32_t s_xo[4096], s_yo[4096];
+static uint8_t s_e4[16], s_e5[32], s_e6[64];
+
+static int fast_decode(const Nv2aTexture *t, uint32_t *out)
+{
+    const uint8_t *base = GUEST(t->offset);
+    const uint32_t *pal = NULL;
+    uint32_t w = t->width, h = t->height, fmt = t->color, x, y;
+    int swz;
+
+    if (!s_e6[63]) {
+        for (x = 0; x < 16; x++) s_e4[x] = (uint8_t)d3d8_expand_channel(x, 4);
+        for (x = 0; x < 32; x++) s_e5[x] = (uint8_t)d3d8_expand_channel(x, 5);
+        for (x = 0; x < 64; x++) s_e6[x] = (uint8_t)d3d8_expand_channel(x, 6);
+    }
+    if (t->cube)
+        return 0;
+    if (d3d8_format_dxt_block_bytes(fmt)) {
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++)
+                d3d8_dxt_decode_texel(base, fmt, x, y, w, &out[(size_t)y * w + x]);
+        return 1;
+    }
+
+    /* The swizzled formats decode as their linear twins (the sampler's
+     * linear_twin); 0x0B, the palette format, is only ever swizzled. */
+    swz = d3d8_format_is_swizzled(fmt);
+    if (swz) {
+        switch (fmt) {
+        case 0x02: fmt = 0x10; break;
+        case 0x03: fmt = 0x1C; break;
+        case 0x04: fmt = 0x1D; break;
+        case 0x05: fmt = 0x11; break;
+        case 0x06: fmt = 0x12; break;
+        case 0x07: fmt = 0x1E; break;
+        case 0x0B: break;
+        default:   return 0;
+        }
+    } else if (fmt != 0x10 && fmt != 0x11 && fmt != 0x12 && fmt != 0x1C
+               && fmt != 0x1D && fmt != 0x1E) {
+        return 0;
+    }
+    if (fmt == 0x0B) {
+        if (!t->palette)
+            return -1;
+        pal = (const uint32_t *)GUEST(t->palette);
+    }
+    if (swz) {
+        uint32_t mx, my;
+        xbox_swizzle_masks(w, h, &mx, &my);
+        for (x = 0; x < w; x++) s_xo[x] = swizzle_deposit(x, mx);
+        for (y = 0; y < h; y++) s_yo[y] = swizzle_deposit(y, my);
+    }
+
+    for (y = 0; y < h; y++) {
+        const uint8_t *row = swz ? base : base + (size_t)y * t->pitch;
+        uint32_t *o = out + (size_t)y * w;
+        for (x = 0; x < w; x++) {
+            uint32_t i = swz ? (s_xo[x] | s_yo[y]) : x, v;
+            switch (fmt) {
+            case 0x12:                                      /* A8R8G8B8 */
+                o[x] = ((const uint32_t *)row)[i];
+                break;
+            case 0x1E:                                      /* X8R8G8B8 */
+                o[x] = ((const uint32_t *)row)[i] | 0xFF000000u;
+                break;
+            case 0x11:                                      /* R5G6B5 */
+                v = ((const uint16_t *)row)[i];
+                o[x] = 0xFF000000u | ((uint32_t)s_e5[(v >> 11) & 0x1F] << 16)
+                     | ((uint32_t)s_e6[(v >> 5) & 0x3F] << 8) | s_e5[v & 0x1F];
+                break;
+            case 0x10:                                      /* A1R5G5B5 */
+            case 0x1C:                                      /* X1R5G5B5 */
+                v = ((const uint16_t *)row)[i];
+                o[x] = (fmt == 0x1C || (v & 0x8000u) ? 0xFF000000u : 0u)
+                     | ((uint32_t)s_e5[(v >> 10) & 0x1F] << 16)
+                     | ((uint32_t)s_e5[(v >> 5) & 0x1F] << 8) | s_e5[v & 0x1F];
+                break;
+            case 0x1D:                                      /* A4R4G4B4 */
+                v = ((const uint16_t *)row)[i];
+                o[x] = ((uint32_t)s_e4[(v >> 12) & 0xF] << 24)
+                     | ((uint32_t)s_e4[(v >> 8) & 0xF] << 16)
+                     | ((uint32_t)s_e4[(v >> 4) & 0xF] << 8) | s_e4[v & 0xF];
+                break;
+            default:                                        /* 0x0B, P8 */
+                o[x] = pal[row[i]];
+                break;
+            }
+        }
+    }
+    return 1;
+}
+
+static uint32_t *s_check;
+static size_t s_check_n;
+static uint32_t s_check_tex, s_check_bad;
+
+static int decode_into(const Nv2aTexture *t)
+{
+    static int check = -1;
+    size_t n = (size_t)t->width * t->height;
+    int r;
+
+    if (s_decode_n < n) {
+        free(s_decode);
+        s_decode_n = n;
+        s_decode = (uint32_t *)malloc(s_decode_n * 4);
+        if (!s_decode) {
+            s_decode_n = 0;
+            return 0;
+        }
+    }
+    r = fast_decode(t, s_decode);
+    if (r < 0)
+        return 0;
+    if (!r)
+        return nv2a_backend_decode_texture(t, s_decode);
+
+    if (check < 0)
+        check = getenv("RECOMP_GPUBE_TEXCHECK") != NULL;
+    if (check) {
+        size_t i;
+        if (s_check_n < n) {
+            free(s_check);
+            s_check_n = n;
+            s_check = (uint32_t *)malloc(n * 4);
+            if (!s_check) {
+                s_check_n = 0;
+                return 1;
+            }
+        }
+        s_check_tex++;
+        if (nv2a_backend_decode_texture(t, s_check) && memcmp(s_check, s_decode, n * 4)) {
+            for (i = 0; i < n && s_check[i] == s_decode[i]; i++)
+                ;
+            if (s_check_bad++ < 32)
+                fprintf(stderr, "[GPUBE-TEXCHECK] MISMATCH %08X %ux%u fmt %02X pitch %u: "
+                                "texel (%u,%u) fast %08X sampler %08X\n",
+                        t->offset, t->width, t->height, t->color, t->pitch,
+                        (unsigned)(i % t->width), (unsigned)(i / t->width),
+                        s_decode[i], s_check[i]);
+            memcpy(s_decode, s_check, n * 4);     /* draw what the sampler gives */
+        }
+    }
+    return 1;
+}
+
+/* Whether [va, va + bytes) is guest memory: the 64 MB of RAM or its view in
+ * the contiguous window at 0x80000000. A texture descriptor the executor
+ * decoded from a desynchronised pushbuffer can name any address, and hashing
+ * or decoding it then faulted the whole process (seen in the driving
+ * missions); such a texture is skipped instead, as the executor's own reads
+ * are bounds-checked. */
+static int guest_range_ok(uint32_t va, uint32_t bytes)
+{
+    const uint32_t ram = 64u * 1024u * 1024u;
+    uint32_t base = va >= 0x80000000u ? 0x80000000u : 0u;
+    uint32_t off = va - base;
+    return bytes <= ram && off <= ram - bytes;
+}
+
+static int tex_range_ok(const Nv2aTexture *t)
+{
+    uint32_t bytes = tex_bytes_all(t), faces = t->cube ? 6u : 1u;
+    if (t->cube) {
+        uint32_t stride = nv2a_backend_cube_face_stride(t);
+        if (!guest_range_ok(t->offset, stride * 5u + bytes))
+            return 0;
+    } else if (!guest_range_ok(t->offset, bytes * faces)) {
+        return 0;
+    }
+    return !t->palette || guest_range_ok(t->palette, 1024);
+}
+
+/* Whether texture t reads surface r exactly as it is: the same bytes, layout
+ * and size, in A8R8G8B8, whose decode (fast_decode) copies texels unchanged
+ * into the same B8G8R8A8 a surface is drawn in. Not the current target (GL
+ * cannot sample what it draws into either), and only a surface made current
+ * this frame, which therefore holds memory's contents plus its own drawing.
+ * Any other view of a surface's memory -- Nightfire samples a linear 16-bit
+ * one as a swizzled texture -- reads guest memory, as before. */
+static int rt_samples_as(const Rt *r, const Nv2aTexture *t)
+{
+    if (r == s_cur_rt || r->frame != s_frame || nv2a_backend_shadow())
+        return 0;
+    if (t->cube || t->offset != r->va || t->width != r->w || t->height != r->h
+            || r->bpp != 4)
+        return 0;
+    return (t->color == 0x06 && r->swz)                         /* swizzled */
+        || (t->color == 0x12 && !r->swz && t->pitch == r->pitch); /* linear */
+}
+
+/* A texture over a surface's memory: the surface itself when that reads the
+ * same (rt_samples_as), else 0 after its queued copy, if any, has reached
+ * memory for the texture to read. */
+static GLuint tex_from_surface(const Nv2aTexture *t)
+{
+    uint32_t i, lo = t->offset, hi;
+
+    hi = lo + (t->cube ? 6u * nv2a_backend_cube_face_stride(t) : tex_bytes_all(t));
+    for (i = 0; i < MAX_RT; i++) {
+        Rt *r = &s_rt[i];
+        if (!r->tex || r->va >= hi || r->va + rt_bytes(r) <= lo)
+            continue;
+        if (rt_samples_as(r, t))
+            return r->tex;
+        rt_complete(r);
+    }
+    return 0;
+}
+
+static GLuint tex_get(const Nv2aTexture *t)
+{
+    TexE *e = NULL, *victim = &s_tex[0];
+    uint32_t i, stride = 0, cube = t->cube ? 1 : 0, levels = tex_levels(t);
+    GLenum target;
+    uint64_t h;
+    int fresh;
+    double t0 = 0;
+
+    if (!t->width || !t->height || t->width > 4096 || t->height > 4096)
+        return 0;
+    if (!tex_range_ok(t))
+        return 0;
+    {
+        GLuint v = tex_from_surface(t);
+        if (v)
+            return v;
+    }
+    if (texstat_on())
+        s_texstat_lookups++;
+    if (cube && t->width != t->height)
+        cube = 0;
+    for (i = 0; i < MAX_TEX; i++) {
+        TexE *c = &s_tex[i];
+        if (c->tex && c->off == t->offset && c->w == t->width && c->h == t->height
+                && c->pitch == tex_pitch(t) && c->color == t->color
+                && c->palette == t->palette && c->cube == cube && c->levels == levels) {
+            e = c;
+            break;
+        }
+        if (!c->tex || c->last_use < victim->last_use)
+            victim = c;
+    }
+    if (e && e->checked_frame == s_frame) {
+        e->last_use = ++s_use;
+        return e->tex;
+    }
+    if (cube)
+        stride = nv2a_backend_cube_face_stride(t);
+    if (texstat_on())
+        t0 = texstat_now_ms();
+    {
+        Nv2aTexture k = *t;
+        k.cube = cube;
+        h = tex_hash(&k, stride);
+    }
+    if (texstat_on()) {
+        s_texstat_hashes++;
+        s_texstat_hash_ms += texstat_now_ms() - t0;
+    }
+    if (e && e->hash == h) {
+        e->checked_frame = s_frame;
+        e->last_use = ++s_use;
+        return e->tex;
+    }
+    fresh = !e;
+    if (texstat_on())
+        t0 = texstat_now_ms();
+    target = cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
+    if (!e) {
+        uint32_t f, l;
+        e = victim;
+        if (e->tex) {
+            tex_forget(e->tex);
+            glDeleteTextures(1, &e->tex);
+        }
+        memset(e, 0, sizeof *e);
+        glGenTextures(1, &e->tex);
+        if (!e->tex)
+            return 0;
+        tex_bind(UNIT_SCRATCH, target, e->tex);
+        /* Complete with exactly the levels uploaded: a sampler's mip filter
+         * then never reaches a level that is not there. */
+        glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, (GLint)levels - 1);
+        for (f = 0; f < (cube ? 6u : 1u); f++)
+            for (l = 0; l < levels; l++)
+                glTexImage2D(cube ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + f : GL_TEXTURE_2D,
+                             (GLint)l, GL_RGBA8, (GLsizei)mip_dim(t->width, l),
+                             (GLsizei)mip_dim(t->height, l), 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+        e->off = t->offset; e->w = t->width; e->h = t->height;
+        e->pitch = tex_pitch(t); e->color = t->color;
+        e->palette = t->palette; e->cube = cube; e->levels = levels;
+    }
+    tex_bind(UNIT_SCRATCH, target, e->tex);
+    {
+        /* Each face, then each level after the one before it. */
+        uint32_t f, l;
+        for (f = 0; f < (cube ? 6u : 1u); f++) {
+            Nv2aTexture lv = *t;
+            lv.offset = t->offset + f * stride;
+            lv.cube = 0;
+            for (l = 0; l < levels; l++) {
+                lv.width = mip_dim(t->width, l);
+                lv.height = mip_dim(t->height, l);
+                if (!decode_into(&lv))
+                    return 0;
+                glTexSubImage2D(cube ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + f : GL_TEXTURE_2D,
+                                (GLint)l, 0, 0, (GLsizei)lv.width, (GLsizei)lv.height,
+                                GL_BGRA, GL_UNSIGNED_BYTE, s_decode);
+                lv.offset += level_bytes(t->color, lv.width, lv.height);
+            }
+        }
+    }
+    e->hash = h;
+    e->checked_frame = s_frame;
+    e->last_use = ++s_use;
+    if (texstat_on())
+        texstat_note(t, fresh, texstat_now_ms() - t0);
+    return e->tex;
+}
+
+/* ---- State -------------------------------------------------------------- */
+
+/* NV2A's blend, compare and stencil values are OpenGL's own enums: they go
+ * through as they are when GL knows them, else as the D3D11 file's
+ * defaults. */
+static GLenum blend_factor(uint32_t gl)
+{
+    switch (gl) {
+    case 0: case 1:
+    case 0x300: case 0x301: case 0x302: case 0x303: case 0x304:
+    case 0x305: case 0x306: case 0x307: case 0x308:
+    case 0x8001: case 0x8002: case 0x8003: case 0x8004:
+        return gl;
+    default:
+        return GL_ONE;
+    }
+}
+
+static GLenum blend_op(uint32_t gl)
+{
+    switch (gl) {
+    case 0x800A: case 0x800B: case 0x8007: case 0x8008:
+        return gl;
+    default:
+        return GL_FUNC_ADD;
+    }
+}
+
+static GLenum cmp_func(uint32_t gl)
+{
+    return (gl >= 0x200 && gl <= 0x207) ? gl : GL_ALWAYS;
+}
+
+static GLenum stencil_op(uint32_t gl)
+{
+    switch (gl) {
+    case 0: case 0x1E01: case 0x1E02: case 0x1E03: case 0x150A: case 0x8507: case 0x8508:
+        return gl;
+    default:
+        return GL_KEEP;
+    }
+}
+
+static GLint addr_mode(uint32_t nv)
+{
+    switch (nv) {
+    case 1:  return GL_REPEAT;
+    case 2:  return GL_MIRRORED_REPEAT;
+    case 4:  return GL_CLAMP_TO_BORDER;     /* border colour 0, as D3D11's */
+    default: return GL_CLAMP_TO_EDGE;
+    }
+}
+
+/* Sampler objects by their parameters: a frame uses a handful. */
+#define STATE_CACHE 256
+typedef struct { GLint min, mag, wrap_s, wrap_t; float bias, max_lod; } SampD;
+typedef struct { SampD d; GLuint s; } SampE;
+static SampE s_samp[STATE_CACHE];
+static int   s_nsamp;
+
+static GLuint sampler(const Nv2aTexture *t)
+{
+    SampD d;
+    /* Without the mip chain (RECOMP_GPUBE_MIPMAPS=0) as rc_texel does it:
+     * tent (bilinear) for MAG 2, or MIN 2/4/6; nearest otherwise. */
+    uint32_t mag = (t->filter >> 24) & 0xF, min = (t->filter >> 16) & 0xFF;
+    int i;
+
+    memset(&d, 0, sizeof d);
+    if (mips_on()) {
+        /* As the title set them. MIN: 1 box and 2 tent at LOD 0; 3/4 box/tent
+         * from the nearest level, 5/6 between the two nearest; 7 convolution
+         * at LOD 0, taken as tent. MAG: 1 box, 2 tent, 4 convolution (tent).
+         * The bias is MIPMAP_LOD_BIAS, signed 5.8 fixed point in bits 0-12. */
+        int min_lin = min == 2 || min == 4 || min == 6 || min == 7;
+        int mag_lin = mag == 2 || mag == 4;
+        int mip_lin = min == 5 || min == 6;
+        d.min = min_lin ? (mip_lin ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR_MIPMAP_NEAREST)
+                        : (mip_lin ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_NEAREST);
+        d.mag = mag_lin ? GL_LINEAR : GL_NEAREST;
+        d.bias = (float)((int32_t)(t->filter << 19) >> 19) / 256.0f;
+        d.max_lod = (min >= 3 && min <= 6) ? 1000.0f : 0.0f;
+    } else {
+        int lin = mag == 2 || min == 2 || min == 4 || min == 6;
+        d.min = lin ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_NEAREST;
+        d.mag = lin ? GL_LINEAR : GL_NEAREST;
+        d.max_lod = 1000.0f;
+    }
+    d.wrap_s = addr_mode(t->addr_u);
+    d.wrap_t = addr_mode(t->addr_v);
+    for (i = 0; i < s_nsamp; i++)
+        if (!memcmp(&s_samp[i].d, &d, sizeof d))
+            return s_samp[i].s;
+    if (s_nsamp == STATE_CACHE)
+        return s_samp[0].s;
+    s_samp[s_nsamp].d = d;
+    glGenSamplers(1, &s_samp[s_nsamp].s);
+    glSamplerParameteri(s_samp[s_nsamp].s, GL_TEXTURE_MIN_FILTER, d.min);
+    glSamplerParameteri(s_samp[s_nsamp].s, GL_TEXTURE_MAG_FILTER, d.mag);
+    glSamplerParameteri(s_samp[s_nsamp].s, GL_TEXTURE_WRAP_S, d.wrap_s);
+    glSamplerParameteri(s_samp[s_nsamp].s, GL_TEXTURE_WRAP_T, d.wrap_t);
+    glSamplerParameteri(s_samp[s_nsamp].s, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    glSamplerParameterf(s_samp[s_nsamp].s, GL_TEXTURE_LOD_BIAS, d.bias);
+    glSamplerParameterf(s_samp[s_nsamp].s, GL_TEXTURE_MAX_LOD, d.max_lod);
+    return s_samp[s_nsamp++].s;
+}
+
+/* ---- Back end calls ----------------------------------------------------- */
+
+static float zscale(const Nv2aRenderState *rs)
+{
+    /* SET_CLIP_MAX holds the depth buffer's full scale: 0xFFFFFF for Z24,
+     * 0xFFFF for Z16. */
+    return (rs && rs->depth_max > 1.0f) ? rs->depth_max : 16777215.0f;
+}
+
+/* The title's polygon offset (SET_POLY_OFFSET_FILL_ENABLE,
+ * SET_POLYGON_OFFSET_SCALE_FACTOR/_BIAS), with glPolygonOffset's meaning:
+ * factor times the depth slope plus units of the depth buffer's smallest
+ * step. Ours is D24 whatever the title's, so a unit is 2^-24 as on the
+ * console's Z24, and 256 of them for a Z16 surface. Without it a decal on a
+ * wall -- the shadow behind the barrels in The Exchange's courtyard -- sat at
+ * the wall's own depth and the two took turns winning the depth test.
+ * RECOMP_GPUBE_POLY_OFFSET=0 leaves it out, as before. */
+static void raster_state(const Nv2aRenderState *rs)
+{
+    static int on = -1, shown;
+    float bias, slope;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_GPUBE_POLY_OFFSET");
+        on = !(e && e[0] == '0');
+    }
+    if (!on || !rs || !rs->poly_offset_fill) {
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        return;
+    }
+    bias = (float)lrintf(rs->poly_offset_units * (zscale(rs) > 70000.0f ? 1.0f : 256.0f));
+    slope = rs->poly_offset_factor;
+    if (bias == 0.0f && slope == 0.0f) {
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        return;
+    }
+    if (shown++ < 4)
+        fprintf(stderr, "[GPUBE] polygon offset: factor %g units %g (depth bias %g)\n",
+                slope, rs->poly_offset_units, bias);
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(slope, bias);
+}
+
+/* The rasterizer state for a draw, with the scissor set to the title's window
+ * clip (SET_WINDOW_CLIP, Nv2aRenderState.window_*), else to the whole surface.
+ * Split-screen sets it to one player's half before each of that player's
+ * passes; without it their triangles reached into the other half. Surface
+ * rows are framebuffer rows here, so the rectangle goes in as it is.
+ * RECOMP_GPUBE_WINDOW_CLIP=0 leaves it out (the whole surface always). */
+static void raster_clip(const Nv2aRenderState *rs)
+{
+    static int on = -1;
+    int32_t w = s_cur_rt ? (int32_t)s_cur_rt->w : 16384;
+    int32_t h = s_cur_rt ? (int32_t)s_cur_rt->h : 16384;
+    int32_t x0 = 0, y0 = 0, x1 = w, y1 = h;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_GPUBE_WINDOW_CLIP");
+        on = !(e && e[0] == '0');
+    }
+    if (on && rs && rs->window_clip) {
+        x0 = (int32_t)rs->window_x0;
+        y0 = (int32_t)rs->window_y0;
+        x1 = (int32_t)rs->window_x1;
+        y1 = (int32_t)rs->window_y1;
+        if (x1 > w) x1 = w;
+        if (y1 > h) y1 = h;
+    }
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(x0, y0, x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0);
+    raster_state(rs);
+}
+
+static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
+                     uint32_t flags, uint32_t argb, uint32_t zstencil)
+{
+    if (s_log_draws)
+        fprintf(stderr, "[GPUBE-DRAW] #%u -> %08X pitch %u clip %ux%u %s  clear %X argb %08X "
+                        "zstencil %08X zeta %08X\n",
+                s_log_seq++, s->color_va, s->pitch, s->width, s->height,
+                SURF_SWZ(s) ? "swizzled" : "linear", flags, argb, zstencil, rs->zeta_va);
+    if (!device_up() || !bind(s, rs))
+        return;
+    /* A clear ignores the scissor and the write masks, as D3D11's does. */
+    glDisable(GL_SCISSOR_TEST);
+    if (flags & 0xF0) {
+        float c[4] = { ((argb >> 16) & 0xFF) / 255.0f, ((argb >> 8) & 0xFF) / 255.0f,
+                       (argb & 0xFF) / 255.0f, ((argb >> 24) & 0xFF) / 255.0f };
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glClearBufferfv(GL_COLOR, 0, c);
+        s_cur_rt->dirty = s_cur_rt->drawn = 1;
+    }
+    if ((flags & 0x3) && s_cur_ds) {
+        float depth;
+        GLint st;
+        if (zscale(rs) > 70000.0f) {
+            depth = (float)(zstencil >> 8) / 16777215.0f;
+            st = (GLint)(zstencil & 0xFF);
+        } else {
+            depth = (float)(zstencil & 0xFFFF) / 65535.0f;
+            st = 0;
+        }
+        glDepthMask(GL_TRUE);
+        glStencilMask(0xFF);
+        if ((flags & 0x3) == 0x3)
+            glClearBufferfi(GL_DEPTH_STENCIL, 0, depth, st);
+        else if (flags & 1)
+            glClearBufferfv(GL_DEPTH, 0, &depth);
+        else
+            glClearBufferiv(GL_STENCIL, 0, &st);
+    }
+    gl_check("clear");
+}
+
+static void set_output_state(const Nv2aRenderState *rs)
+{
+    int have_ds = s_cur_ds != NULL;
+
+    if (rs->blend_enable) {
+        glEnable(GL_BLEND);
+        glBlendFunc(blend_factor(rs->blend_src), blend_factor(rs->blend_dst));
+        glBlendEquation(blend_op(rs->blend_eq));
+        glBlendColor(((rs->blend_color >> 16) & 0xFF) / 255.0f,
+                     ((rs->blend_color >> 8) & 0xFF) / 255.0f,
+                     (rs->blend_color & 0xFF) / 255.0f,
+                     ((rs->blend_color >> 24) & 0xFF) / 255.0f);
+    } else {
+        glDisable(GL_BLEND);
+    }
+    glColorMask((rs->color_mask & 0x00010000u) != 0, (rs->color_mask & 0x00000100u) != 0,
+                (rs->color_mask & 0x00000001u) != 0, (rs->color_mask & 0x01000000u) != 0);
+    if (have_ds && rs->depth_test_enable) {
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(cmp_func(rs->depth_func));
+        glDepthMask(rs->depth_write ? GL_TRUE : GL_FALSE);
+    } else {
+        glDisable(GL_DEPTH_TEST);
+    }
+    if (have_ds && rs->stencil_enable) {
+        glEnable(GL_STENCIL_TEST);
+        glStencilFunc(cmp_func(rs->stencil_func), (GLint)(rs->stencil_ref & 0xFF),
+                      rs->stencil_func_mask & 0xFF);
+        glStencilMask(rs->stencil_write_mask & 0xFF);
+        glStencilOp(stencil_op(rs->stencil_fail), stencil_op(rs->stencil_zfail),
+                    stencil_op(rs->stencil_zpass));
+    } else {
+        glDisable(GL_STENCIL_TEST);
+    }
+}
+
+/* The title's W-buffer (Nv2aRenderState.z_perspective): depth from each
+ * pixel's w, mapped from [SET_CLIP_MIN, SET_CLIP_MAX], as the NV2A stores it,
+ * instead of the z the vertex carries. Nightfire's main game sets it
+ * (SET_CONTROL0 0x00110001). Taking z made distant surfaces that nearly
+ * coincide -- the snow-crusted wall behind the barrels in The Exchange's
+ * courtyard and what lies on it -- trade places as the camera moved, where
+ * the console's depth, linear in distance, still told them apart. Writing
+ * depth from the pixel shader costs the early depth test for these draws.
+ * RECOMP_GPUBE_WBUFFER=0 keeps z, as before. */
+static int wbuf_on(const Nv2aRenderState *rs)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_GPUBE_WBUFFER");
+        on = !(e && e[0] == '0');
+    }
+    return on && rs && rs->z_perspective && rs->depth_max > 0.0f
+        && s_p_tex_w && s_p_col_w && s_p_full_w;
+}
+
+/* wd for wbuf_on. The main game sets SET_CLIP_MIN = SET_CLIP_MAX = 16777215
+ * (see the near plane in nv2a_pb_exec.c), a range with nothing in it; w is
+ * then mapped from [0, clip max]. The first batches' w and z ranges go to the
+ * log, to see what units the title's w comes in. */
+static void wbuf_fill(Consts *k, const Nv2aRenderState *rs, const Nv2aBatch *b)
+{
+    static int shown;
+    float lo_clip;
+    memset(k->wd, 0, sizeof k->wd);
+    if (!wbuf_on(rs))
+        return;
+    lo_clip = rs->depth_max > rs->depth_min ? rs->depth_min : 0.0f;
+    k->wd[0] = lo_clip;
+    k->wd[1] = 1.0f / (rs->depth_max - lo_clip);
+    if (shown < 8 && b->count >= 30) {
+        float wlo = 1e30f, whi = 0.0f, zlo = 1e30f, zhi = -1e30f;
+        uint32_t i;
+        for (i = 0; i < b->count; i++) {
+            float r = b->full ? b->full[i].rhw : b->vertices[i].rhw;
+            float z = b->full ? b->full[i].z : b->vertices[i].z;
+            float w = r > 0.0f ? 1.0f / r : 0.0f;
+            if (w < wlo) wlo = w;
+            if (w > whi) whi = w;
+            if (z < zlo) zlo = z;
+            if (z > zhi) zhi = z;
+        }
+        fprintf(stderr, "[GPUBE] W-buffer: clip %g..%g (mapped from %g), batch of %u: "
+                        "w %g..%g  z %g..%g\n", rs->depth_min, rs->depth_max, lo_clip,
+                b->count, wlo, whi, zlo, zhi);
+        shown++;
+    }
+}
+
+/* Surface pixels to clip space: x as D3D11's, y the other way up (surface row
+ * 0 at the bottom of GL's window, which is framebuffer row 0). */
+static void fill_vp_alpha(Consts *k, const Nv2aRenderState *rs)
+{
+    k->vp[0] = 2.0f / (float)s_cur_rt->w;
+    k->vp[1] = 2.0f / (float)s_cur_rt->h;
+    k->vp[2] = 1.0f / zscale(rs);
+    k->vp[3] = 0.0f;
+    k->tx[0] = k->tx[1] = 0.0f;
+    k->tx[2] = (float)(rs->alpha_ref & 0xFF);
+    k->tx[3] = rs->alpha_test_enable && rs->alpha_func >= 0x200 && rs->alpha_func <= 0x207
+             ? (float)(rs->alpha_func - 0x200) : 7.0f;
+}
+
+/* Draws by path since the last shadow report: 0 stage 0 textured, 1 untextured,
+ * 2 register combiners, 3 a texture the simple path could not get, 4 a
+ * combiner stage texture it could not get. */
+static uint32_t s_path[5];
+
+static void log_draw(const char *path, const Nv2aSurface *s, const Nv2aBatch *b)
+{
+    const Nv2aRenderState *rs = b->state;
+    uint32_t st;
+
+    fprintf(stderr, "[GPUBE-DRAW] #%u -> %08X pitch %u clip %ux%u %s  ", s_log_seq, s->color_va,
+            s->pitch, s->width, s->height,
+            SURF_SWZ(s) ? "swizzled" : "linear");
+    fprintf(stderr, "%s %u verts  alpha %u/%X/%u  blend %u %X %X eq %X  "
+                    "depth %u/%X/%u  mask %08X  stencil %u",
+            path, b->count, rs->alpha_test_enable, rs->alpha_func, rs->alpha_ref,
+            rs->blend_enable, rs->blend_src, rs->blend_dst, rs->blend_eq,
+            rs->depth_test_enable, rs->depth_func, rs->depth_write, rs->color_mask,
+            rs->stencil_enable);
+    if (b->full) {
+        const Nv2aVertexFull *v = b->full;
+        fprintf(stderr, "\n[GPUBE-DRAW]     rc: stages %u final %08X %08X program %08X  "
+                        "v0 pos %.1f %.1f %.4f rhw %.4f d0 %.2f %.2f %.2f %.2f",
+                b->combiner->control & 0xFF, b->combiner->final0, b->combiner->final1,
+                b->combiner->stage_program, v->x, v->y, v->z, v->rhw,
+                v->d0[0], v->d0[1], v->d0[2], v->d0[3]);
+        for (st = 0; st < 4; st++) {
+            const Nv2aTexture *t = &b->stage[st];
+            if (!((b->stage_valid >> st) & 1))
+                continue;
+            fprintf(stderr, "\n[GPUBE-DRAW]     stage %u: %08X %ux%u fmt %02X pitch %u addr %u/%u "
+                            "filter %08X  v0 tc %.4f %.4f %.4f %.4f  v1 tc %.4f %.4f",
+                    st, t->offset, t->width, t->height, t->color, t->pitch, t->addr_u,
+                    t->addr_v, t->filter, v[0].tc[st][0], v[0].tc[st][1], v[0].tc[st][2],
+                    v[0].tc[st][3], v[1].tc[st][0], v[1].tc[st][1]);
+        }
+    } else if (b->texture) {
+        const Nv2aTexture *t = b->texture;
+        fprintf(stderr, "\n[GPUBE-DRAW]     tex %08X %ux%u fmt %02X pitch %u  v0 uv %.2f %.2f",
+                t->offset, t->width, t->height, t->color, t->pitch,
+                b->vertices[0].u, b->vertices[0].v);
+    }
+    fputc('\n', stderr);
+    s_log_seq++;
+}
+
+/* The combiner setup and stage textures of a combiner batch, for the full
+ * pixel shader (draw_full, draw_program), bound to units 0-3 (2D) and 4-7
+ * (cube) with their samplers -- every unit, so none still holds a surface
+ * that is now the target. */
+static void full_consts(const Nv2aBatch *b, FullConsts *pf)
+{
+    const Nv2aCombiner *rc = b->combiner;
+    GLuint t2[4] = { 0, 0, 0, 0 }, tc[4] = { 0, 0, 0, 0 }, smp[4] = { 0, 0, 0, 0 };
+    FullConsts f;
+    uint32_t st, i;
+
+    memset(&f, 0, sizeof f);
+    for (i = 0; i < 8; i++) {
+        f.cw[i][0] = rc->color_icw[i];
+        f.cw[i][1] = rc->alpha_icw[i];
+        f.cw[i][2] = rc->color_ocw[i];
+        f.cw[i][3] = rc->alpha_ocw[i];
+        nv2a_rc_unpack(rc->factor0[i], f.fac0[i]);
+        nv2a_rc_unpack(rc->factor1[i], f.fac1[i]);
+    }
+    f.fin[0] = rc->final0;
+    f.fin[1] = rc->final1;
+    f.fin[2] = rc->control;
+    f.fin[3] = rc->stage_program;
+    nv2a_rc_unpack(rc->final_c0, f.fc0);
+    nv2a_rc_unpack(rc->final_c1, f.fc1);
+    memcpy(f.fogc, b->fog_color, sizeof f.fogc);
+    f.stg[0] = b->clip_plane_mode;
+    for (st = 0; st < 4; st++) {
+        const Nv2aTexture *t = &b->stage[st];
+        GLuint v;
+        if (!((b->stage_valid >> st) & 1))
+            continue;
+        v = tex_get(t);
+        if (!v) {
+            s_path[4]++;
+            continue;
+        }
+        f.stg[1] |= 1u << st;
+        if (t->cube && t->width == t->height) {
+            f.stg[2] |= 1u << st;
+            tc[st] = v;
+        } else {
+            t2[st] = v;
+        }
+        /* rc_texel: a swizzled or compressed texture is addressed in [0,1],
+         * a linear one in texels (tex_normalized). */
+        f.tsc[st][0] = tex_normalized(t) ? 1.0f : 1.0f / (float)t->width;
+        f.tsc[st][1] = tex_normalized(t) ? 1.0f : 1.0f / (float)t->height;
+        smp[st] = sampler(t);
+    }
+    for (st = 0; st < 4; st++) {
+        tex_bind((int)st, GL_TEXTURE_2D, t2[st]);
+        tex_bind(4 + (int)st, GL_TEXTURE_CUBE_MAP, tc[st]);
+        samp_bind((int)st, smp[st]);
+        samp_bind(4 + (int)st, smp[st]);
+    }
+    *pf = f;
+}
+
+/* The register-combiner path (Nv2aBatch.full). */
+static void draw_full(const Nv2aBatch *b)
+{
+    const Nv2aRenderState *rs = b->state;
+    const GLsizei stride = sizeof(Nv2aVertexFull);
+    FullConsts f;
+    Consts k;
+    uint32_t off = 0;
+
+    if (!ring_put(&s_vb, b->full, b->count * (uint32_t)sizeof(Nv2aVertexFull), 16, &off))
+        return;
+    attr(0, 3, GL_FLOAT, GL_FALSE, stride, off + offsetof(Nv2aVertexFull, x));
+    attr(1, 1, GL_FLOAT, GL_FALSE, stride, off + offsetof(Nv2aVertexFull, rhw));
+    attr(2, 4, GL_FLOAT, GL_FALSE, stride, off + offsetof(Nv2aVertexFull, d0));
+    attr(3, 4, GL_FLOAT, GL_FALSE, stride, off + offsetof(Nv2aVertexFull, d1));
+    attr(4, 1, GL_FLOAT, GL_FALSE, stride, off + offsetof(Nv2aVertexFull, fog));
+    attr(5, 4, GL_FLOAT, GL_FALSE, stride, off + offsetof(Nv2aVertexFull, tc[0]));
+    attr(6, 4, GL_FLOAT, GL_FALSE, stride, off + offsetof(Nv2aVertexFull, tc[1]));
+    attr(7, 4, GL_FLOAT, GL_FALSE, stride, off + offsetof(Nv2aVertexFull, tc[2]));
+    attr(8, 4, GL_FLOAT, GL_FALSE, stride, off + offsetof(Nv2aVertexFull, tc[3]));
+    attr_mask(0x1FF);
+
+    full_consts(b, &f);
+    fill_vp_alpha(&k, rs);
+    wbuf_fill(&k, rs, b);
+    if (!ub_put(UB_C, &k, sizeof k) || !ub_put(UB_F, &f, sizeof f))
+        return;
+
+    glUseProgram(wbuf_on(rs) ? s_p_full_w : s_p_full);
+    clip_dist(0);
+    raster_clip(rs);
+    set_output_state(rs);
+    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)b->count);
+    s_cur_rt->dirty = s_cur_rt->drawn = 1;
+    gl_check("draw_full");
+}
+
+/* ---- Vertex programs on the GPU (Nv2aProgramBatch) ---------------------
+ *
+ * The NV2A runs a title's vertex programs in its vertex unit; the executor
+ * ran them on the CPU in nv2a_vsh_interp.c. Here each program becomes a
+ * vertex shader: a transcription of that interpreter's vsh_run_dec, operation
+ * for operation, so the GPU computes what the CPU path computed. What happens
+ * after the program is transform_vertex, backend_full_from_xf and the
+ * near-plane clip of nv2a_pb_exec.c, then this file's full vertex shader.
+ * Every value is `precise`: the compiler may neither fuse a multiply and an
+ * add nor reorder a sum, as the C does neither. Programs compile once,
+ * synchronously -- a draw is never skipped. */
+typedef struct {
+    float c[NV2A_VSH_CONSTANTS][4];
+    float pa[4];                /* aa_sx, aa_sy, near z, clip at near z */
+    float pf[4];                /* fog enable, mode, param 0, param 1 */
+    float cf[4];                /* oFog before the program writes it (carry_fog) */
+} ProgConsts;
+
+typedef struct {
+    uint64_t key;
+    GLuint vs;
+    GLuint prog[2];             /* with the full pixel shader; [1] the W-buffer one */
+    GLsizei stride;
+    int failed;
+} Prog;
+
+#define PROG_CACHE 1024         /* power of two */
+static Prog s_prog[PROG_CACHE];
+static ProgConsts s_prog_last;
+static uint32_t s_prog_off, s_prog_gen;
+static int s_prog_last_ok;
+static char s_vsrc[256 * 1024];
+
+static uint32_t vfld(const uint32_t *w, int dw, int lo, int n)
+{
+    return (w[dw] >> lo) & ((1u << n) - 1u);
+}
+
+typedef struct { char *p; size_t cap, len; } Txt;
+
+static void tx(Txt *t, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+    if (t->len >= t->cap)
+        return;
+    va_start(ap, fmt);
+    n = vsnprintf(t->p + t->len, t->cap - t->len, fmt, ap);
+    va_end(ap);
+    t->len = n < 0 || (size_t)n >= t->cap - t->len ? t->cap : t->len + (size_t)n;
+}
+
+/* One source operand, as dec_src and dec_read take it. */
+static void vsrc(Txt *t, const uint32_t *w, int which)
+{
+    static const char sw[] = "xyzw";
+    uint32_t neg, swz, mux, reg, ci = vfld(w, 1, 13, 8);
+
+    if (which == 0) {
+        neg = vfld(w, 1, 8, 1); swz = vfld(w, 1, 0, 8);
+        mux = vfld(w, 2, 26, 2); reg = vfld(w, 2, 28, 4);
+    } else if (which == 1) {
+        neg = vfld(w, 2, 25, 1); swz = vfld(w, 2, 17, 8);
+        mux = vfld(w, 2, 11, 2); reg = vfld(w, 2, 13, 4);
+    } else {
+        neg = vfld(w, 2, 10, 1); swz = vfld(w, 2, 2, 8);
+        mux = vfld(w, 3, 28, 2);
+        reg = (vfld(w, 2, 0, 2) << 2) | vfld(w, 3, 30, 2);
+    }
+    tx(t, neg ? "(-(" : "((");
+    if (mux == 1) {                             /* a temp; 12 is oPos, past it R0 */
+        if (reg == 12) tx(t, "op");
+        else           tx(t, "r%u", reg < 12 ? reg : 0u);
+    } else if (mux == 2) {
+        tx(t, "v%u", vfld(w, 1, 9, 4));
+    } else if (vfld(w, 3, 1, 1)) {              /* c[ci + a0.x], out of range c[0] */
+        tx(t, "cr(%u + a0)", ci);
+    } else {
+        tx(t, "c[%u]", ci < NV2A_VSH_CONSTANTS ? ci : 0u);
+    }
+    tx(t, ").%c%c%c%c)", sw[(swz >> 6) & 3], sw[(swz >> 4) & 3], sw[(swz >> 2) & 3], sw[swz & 3]);
+}
+
+static const char *vmask(uint32_t m, char out[6])
+{
+    int n = 0;
+    out[n++] = '.';
+    if (m & 8) out[n++] = 'x';
+    if (m & 4) out[n++] = 'y';
+    if (m & 2) out[n++] = 'z';
+    if (m & 1) out[n++] = 'w';
+    out[n] = 0;
+    return out;
+}
+
+/* A temp register by number, as the interpreter writes it: 12 is oPos, past
+ * it nothing. */
+static const char *vtemp(uint32_t r, char out[8])
+{
+    if (r == 12) return "op";
+    if (r < 12) { snprintf(out, 8, "r%u", r); return out; }
+    return NULL;
+}
+
+/* The program as a GLSL vertex shader: prog() is vsh_run_dec, main what the
+ * executor does with its output. 0 if it did not fit. */
+static size_t prog_glsl(const Nv2aProgramBatch *pb, char *buf, size_t cap)
+{
+    Txt t = { buf, cap, 0 };
+    uint32_t k, a;
+
+    tx(&t, "%s%s", s_glsl_head, cq_define());
+    { /* The NV2A's 1/16-pixel grid, as the CPU rasteriser applies it
+         * (nv2a_pb_exec.c, subpixel_snap_on); RECOMP_SUBPIXEL_SNAP=0 off. */
+        const char *e = getenv("RECOMP_SUBPIXEL_SNAP");
+        tx(&t, "#define SNAP %d\n", !(e && e[0] == '0'));
+    }
+    { /* A vertex's depth as it is, for the clipper to cut the triangle at the
+         near plane and interpolate it as the CPU rasteriser does
+         (raster_xf_clipped: z * w, clipped, then divided); the rasteriser
+         clamps each pixel's depth to the viewport's 0..1 (depth clamping
+         here). Clamped per vertex before clipping, a triangle reaching behind
+         the eye -- the river below the van in the driving missions' Paris --
+         took 0 or 1 at that corner and wrong depths across, lost the depth
+         test and vanished and came back as the view moved.
+         RECOMP_GPUBE_Z_SATURATE=1 clamps per vertex, as before. */
+        const char *e = getenv("RECOMP_GPUBE_Z_SATURATE");
+        tx(&t, "#define ZSAT %d\n", e && e[0] == '1');
+    }
+    tx(&t, "%s", s_glsl_c);
+    tx(&t, "layout(std140) uniform UP { vec4 c[%u]; vec4 pa; vec4 pf; vec4 cf; };\n",
+       NV2A_VSH_CONSTANTS);
+    for (a = 0; a < NV2A_VSH_INPUTS; a++)
+        if ((pb->input_mask >> a) & 1)
+            tx(&t, "layout(location = %u) in vec4 v%u;\n", a, a);
+    tx(&t,
+       "CQ out vec4 v_d0; CQ out vec4 v_d1; CQ out float v_fog;\n"
+       "out vec4 v_t0; out vec4 v_t1; out vec4 v_t2; out vec4 v_t3;\n"
+       "noperspective out float v_rw; out float v_wv;\n"
+       "out float gl_ClipDistance[2];\n"
+       "struct VX { vec4 pos, d0, d1, fog, t0, t1, t2, t3; };\n"
+       "vec4 cr(int i) { return c[(i < 0 || i >= %u) ? 0 : i]; }\n"
+       "#define INF uintBitsToFloat(0x7F800000u)\n"
+       /* run_ilu, case by case */
+       "float rcp_(float x) { precise float r = 1.0 / x; return x == 0.0 ? INF : r; }\n"
+       "float rcc_(float x) {\n"
+       "  precise float f = 1.0 / x;\n"
+       "  if (abs(f) < 5.42101e-20) f = f < 0.0 ? -5.42101e-20 : 5.42101e-20;\n"
+       "  if (abs(f) > 1.884467e19) f = f < 0.0 ? -1.884467e19 : 1.884467e19;\n"
+       "  return f;\n"
+       "}\n"
+       "vec4 vexp(float x) { precise float fl = floor(x); return vec4(exp2(fl), x - fl, exp2(x), 1.0); }\n"
+       "vec4 vlog(float x) {\n"
+       "  precise float ax = abs(x);\n"
+       "  if (ax == 0.0) return vec4(-INF, 1.0, -INF, 1.0);\n"
+       "  precise float e = floor(log2(ax));\n"
+       "  return vec4(e, ax / exp2(e), log2(ax), 1.0);\n"
+       "}\n"
+       /* powf: x^0 is 1 for any x, 0^p is 0 above 0 and inf below; the
+        * GPU's exp2(p * log2(x)) gives NaN for 0^0. */
+       "float cpow(float x, float p) {\n"
+       "  if (p == 0.0) return 1.0;\n"
+       "  if (x == 0.0) return p < 0.0 ? INF : 0.0;\n"
+       "  return pow(x, p);\n"
+       "}\n"
+       "vec4 vlit(vec4 c) {\n"
+       "  float nl = c.x > 0.0 ? c.x : 0.0, nh = c.y > 0.0 ? c.y : 0.0;\n"
+       "  float p = c.w < -127.9961 ? -127.9961 : (c.w > 127.9961 ? 127.9961 : c.w);\n"
+       "  return vec4(1.0, nl, c.x > 0.0 ? cpow(nh, p) : 0.0, 1.0);\n"
+       "}\n"
+       /* the colour clamp: NaN reads as 0 */
+       "vec4 c01(vec4 v) {\n"
+       "  return mix(mix(vec4(0.0), v, greaterThanEqual(v, vec4(0.0))), vec4(1.0), greaterThan(v, vec4(1.0)));\n"
+       "}\n"
+       /* fog_factor */
+       "float fogf(float d) {\n"
+       "  if (pf.x == 0.0) return 1.0;\n"
+       "  uint m = uint(pf.y); precise float f;\n"
+       "  if (m == 0x800u || m == 0x802u) f = pf.z + exp2(d * pf.w * 16.0) - 1.5;\n"
+       "  else if (m == 0x801u || m == 0x803u) f = pf.z + exp2(-d * d * pf.w * pf.w * 32.0) - 1.5;\n"
+       "  else f = pf.z + d * pf.w - 1.0;\n"
+       "  if (m == 0x802u || m == 0x803u || m == 0x804u) f = abs(f);\n"
+       "  if (isnan(f)) f = 1.0;\n"
+       "  return f < 0.0 ? 0.0 : (f > 1.0 ? 1.0 : f);\n"
+       "}\n"
+       "VX prog() {\n"
+       "  precise vec4 r0 = vec4(0.0), r1 = vec4(0.0), r2 = vec4(0.0), r3 = vec4(0.0);\n"
+       "  precise vec4 r4 = vec4(0.0), r5 = vec4(0.0), r6 = vec4(0.0), r7 = vec4(0.0);\n"
+       "  precise vec4 r8 = vec4(0.0), r9 = vec4(0.0), r10 = vec4(0.0), r11 = vec4(0.0), op = vec4(0.0);\n"
+       "  precise vec4 o1 = vec4(0.0), o2 = vec4(0.0), o3 = vec4(0, 0, 0, 1), o4 = vec4(0, 0, 0, 1);\n"
+       "  precise vec4 o5 = cf, o6 = vec4(0.0), o7 = vec4(0.0), o8 = vec4(0.0), o9 = vec4(0, 0, 0, 1);\n"
+       "  precise vec4 o10 = vec4(0, 0, 0, 1), o11 = vec4(0, 0, 0, 1), o12 = vec4(0, 0, 0, 1);\n"
+       "  int a0 = 0;\n", NV2A_VSH_CONSTANTS);
+
+    for (k = 0; k < pb->length; k++) {
+        const uint32_t *w = pb->program[k];
+        uint32_t mac = vfld(w, 1, 21, 4), ilu = vfld(w, 1, 25, 3);
+        uint32_t mac_mask = vfld(w, 3, 24, 4), ilu_mask = vfld(w, 3, 16, 4);
+        uint32_t tdst = vfld(w, 3, 20, 4), omask = vfld(w, 3, 12, 4);
+        uint32_t oaddr = vfld(w, 3, 3, 8);
+        char m[6], nb[8];
+        const char *d;
+
+        tx(&t, "  { /* %u: %08X %08X %08X */\n    precise vec4 A = ", k, w[1], w[2], w[3]);
+        vsrc(&t, w, 0);
+        tx(&t, ", B = ");
+        vsrc(&t, w, 1);
+        tx(&t, ", C = ");
+        vsrc(&t, w, 2);
+        tx(&t, ";\n    precise vec4 M = vec4(0.0), I = vec4(0.0);\n");
+        switch (mac) {                             /* run_mac */
+        case 0:  break;
+        case 2:  tx(&t, "    M = A * B;\n"); break;
+        case 3:  tx(&t, "    M = A + C;\n"); break;
+        case 4:  tx(&t, "    M = A * B; M = M + C;\n"); break;
+        case 5:  tx(&t, "    { precise float s = A.x * B.x + A.y * B.y + A.z * B.z; M = vec4(s); }\n"); break;
+        case 6:  tx(&t, "    { precise float s = A.x * B.x + A.y * B.y + A.z * B.z + B.w; M = vec4(s); }\n"); break;
+        case 7:  tx(&t, "    { precise float s = A.x * B.x + A.y * B.y + A.z * B.z + A.w * B.w; M = vec4(s); }\n"); break;
+        case 8:  tx(&t, "    M = vec4(1.0, A.y * B.y, A.z, B.w);\n"); break;
+        case 9:  tx(&t, "    M = mix(B, A, lessThan(A, B));\n"); break;
+        case 10: tx(&t, "    M = mix(B, A, greaterThanEqual(A, B));\n"); break;
+        case 11: tx(&t, "    M = vec4(lessThan(A, B));\n"); break;
+        case 12: tx(&t, "    M = vec4(greaterThanEqual(A, B));\n"); break;
+        case 13: tx(&t, "    M = A; a0 = int(floor(A.x + 0.001));\n"); break;
+        default: tx(&t, "    M = A;\n"); break;   /* mov, and 14/15 as the C leaves them */
+        }
+        switch (ilu) {                             /* run_ilu */
+        case 0:  break;
+        case 2:  tx(&t, "    I = vec4(rcp_(C.x));\n"); break;
+        case 3:  tx(&t, "    I = vec4(rcc_(C.x));\n"); break;
+        case 4:  tx(&t, "    { precise float s = sqrt(abs(C.x)); s = 1.0 / s; I = vec4(s); }\n"); break;
+        case 5:  tx(&t, "    I = vexp(C.x);\n"); break;
+        case 6:  tx(&t, "    I = vlog(C.x);\n"); break;
+        case 7:  tx(&t, "    I = vlit(C);\n"); break;
+        default: tx(&t, "    I = C;\n"); break;   /* mov */
+        }
+        /* The writes, in the interpreter's order: MAC temp, ILU temp (R1 when
+         * paired with any MAC op), then the output. */
+        if (mac && mac != 13 && mac_mask && (d = vtemp(tdst, nb)) != NULL)
+            tx(&t, "    %s%s = M%s;\n", d, vmask(mac_mask, m), m);
+        if (ilu && ilu_mask && (d = vtemp(mac ? 1u : tdst, nb)) != NULL)
+            tx(&t, "    %s%s = I%s;\n", d, vmask(ilu_mask, m), m);
+        if (omask && vfld(w, 3, 11, 1) && oaddr < 13) {   /* to c[]: never sent here */
+            const char *src = vfld(w, 3, 2, 1) ? "I" : "M";
+            if (oaddr == 0) tx(&t, "    op%s = %s%s;\n", vmask(omask, m), src, m);
+            else            tx(&t, "    o%u%s = %s%s;\n", oaddr, vmask(omask, m), src, m);
+        }
+        tx(&t, "  }\n");
+    }
+    tx(&t,
+       "  VX x;\n"
+       "  x.pos = op; x.d0 = c01(o3); x.d1 = c01(o4); x.fog = o5;\n"
+       "  x.t0 = o9; x.t1 = o10; x.t2 = o11; x.t3 = o12;\n"
+       "  return x;\n"
+       "}\n"
+       /* transform_vertex, backend_full_from_xf, the full vertex shader, and
+        * the two near planes as clip distances (xf_clip_dist: w = 1e-3, and
+        * screen z = near z). w > 0 takes the full shader's w exactly; a w at
+        * or behind the eye stays as it is for the clipper. */
+       "void main() {\n"
+       "  VX x = prog();\n"
+       "  precise vec4 pos = x.pos;\n"
+       "  if (floatBitsToUint(pos.w) == 0u) pos.w = 1.0;\n"
+       "  pos.x = pos.x * pa.x; pos.y = pos.y * pa.y;\n"
+       "  precise float w = pos.w, rhw = 1.0 / w;\n"
+       "  precise float wc = w > 0.0 ? 1.0 / max(rhw, 1e-20) : w;\n"
+       "  if (SNAP != 0) pos.xy = trunc(pos.xy * 16.0) / 16.0;\n"
+       "  precise float sx = pos.x * vp.x - 1.0, sy = pos.y * vp.y - 1.0, sz = pos.z * vp.z;\n"
+       "  if (ZSAT != 0) sz = clamp(sz, 0.0, 1.0);\n"
+       "  precise float zd = pos.z * w - pa.z * w;\n"
+       "  gl_Position = vec4(sx * wc, sy * wc, (sz * 2.0 - 1.0) * wc, wc);\n"
+       "  v_d0 = x.d0; v_d1 = x.d1; v_fog = fogf(x.fog.x);\n"
+       "  v_t0 = x.t0; v_t1 = x.t1; v_t2 = x.t2; v_t3 = x.t3;\n"
+       "  v_rw = rhw; v_wv = w;\n"
+       "  float cd0 = w - 1e-3, cd1 = pa.w != 0.0 ? zd : 1.0;\n"
+       "  if (isinf(cd0) || isnan(cd0) || isinf(zd) || isnan(zd)) { cd0 = -1.0; cd1 = -1.0; }   /* no position at all */\n"
+       "  gl_ClipDistance[0] = cd0; gl_ClipDistance[1] = cd1;\n"
+       "}\n");
+    return t.len < t.cap ? t.len : 0;
+}
+
+static uint64_t fnv64(const void *p, size_t n, uint64_t h)
+{
+    const uint8_t *b = (const uint8_t *)p;
+    while (n--)
+        h = (h ^ *b++) * 1099511628211ull;
+    return h;
+}
+
+/* The shader for this batch's program and inputs. NULL if it cannot be built
+ * (logged once per program). */
+static Prog *prog_get(const Nv2aProgramBatch *pb)
+{
+    static uint32_t last_words[NV2A_VSH_SLOTS][4], last_len, last_mask;
+    static Prog *last;
+    static unsigned shown;
+    uint64_t key;
+    uint32_t i, slot, n = 0;
+    size_t len;
+    Prog *p;
+
+    if (last && pb->length == last_len && pb->input_mask == last_mask
+            && !memcmp(last_words, pb->program, pb->length * 16))
+        return last;
+    key = fnv64(pb->program, pb->length * 16, 1469598103934665603ull);
+    key = fnv64(&pb->input_mask, sizeof pb->input_mask, key) | 1;
+    slot = (uint32_t)(key ^ (key >> 32)) & (PROG_CACHE - 1);
+    for (i = 0; i < PROG_CACHE; i++) {
+        p = &s_prog[(slot + i) & (PROG_CACHE - 1)];
+        if (!p->key || p->key == key)
+            break;
+    }
+    if (i == PROG_CACHE)
+        return NULL;                            /* full: a thousand programs */
+    if (!p->key) {
+        double t0 = texstat_now_ms(), ms;
+        p->key = key;
+        len = prog_glsl(pb, s_vsrc, sizeof s_vsrc);
+        if (len) {
+            const char *src = s_vsrc;
+            p->vs = shader(GL_VERTEX_SHADER, &src, 1, "vertex program");
+        }
+        /* The non-W-buffer pairing is the common one; link it now, so a
+         * failure shows here, and the other when a draw needs it. */
+        if (p->vs)
+            p->prog[0] = link(p->vs, s_fs_full, "vertex program");
+        p->failed = !p->prog[0];
+        for (i = 0; i < NV2A_VSH_INPUTS; i++)
+            n += (pb->input_mask >> i) & 1;
+        p->stride = (GLsizei)(16 * n);
+        ms = texstat_now_ms() - t0;
+        if (shown++ < 64)
+            fprintf(stderr, "[GPUBE] vertex program %016llX: %u instructions, inputs %04X, %s\n",
+                    (unsigned long long)key, pb->length, pb->input_mask,
+                    p->failed ? "FAILED" : "compiled");
+        if (ms > 50 && shown < 64)
+            fprintf(stderr, "[GPUBE]   compile took %.0f ms\n", ms);
+    }
+    if (p->failed)
+        return NULL;
+    memcpy(last_words, pb->program, pb->length * 16);
+    last_len = pb->length;
+    last_mask = pb->input_mask;
+    last = p;
+    return p;
+}
+
+static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
+{
+    const Nv2aProgramBatch *pb = b->program;
+    const Nv2aRenderState *rs = b->state;
+    FullConsts f;
+    Consts k;
+    ProgConsts pc;
+    uint32_t voff = 0, ioff = 0, vbytes, i, n = 0, mask = 0;
+    int w;
+    Prog *p;
+
+    if (!pb->index_count || !device_up() || !bind(s, rs))
+        return;
+    if (!(p = prog_get(pb)))
+        return;
+    w = wbuf_on(rs) && s_fs_full_wv;
+    if (w && !p->prog[1]) {
+        p->prog[1] = link(p->vs, s_fs_full_wv, "vertex program W-buffer");
+        if (!p->prog[1])
+            w = 0;
+    }
+    vbytes = pb->vertex_count * (uint32_t)p->stride;
+    if (vbytes && !ring_put(&s_vb, pb->inputs, vbytes, 16, &voff))
+        return;
+    if (!ring_put(&s_ib, pb->indices, pb->index_count * 4u, 16, &ioff))
+        return;
+    for (i = 0; i < NV2A_VSH_INPUTS; i++)
+        if ((pb->input_mask >> i) & 1) {
+            attr(i, 4, GL_FLOAT, GL_FALSE, p->stride, voff + 16 * n++);
+            mask |= 1u << i;
+        }
+    attr_mask(mask);
+
+    memcpy(pc.c, pb->constants, sizeof pc.c);
+    pc.pa[0] = pb->aa_sx;
+    pc.pa[1] = pb->aa_sy;
+    pc.pa[2] = pb->near_z;
+    pc.pa[3] = pb->clip_near_z ? 1.0f : 0.0f;
+    pc.pf[0] = pb->fog_enable ? 1.0f : 0.0f;
+    pc.pf[1] = (float)pb->fog_mode;
+    pc.pf[2] = pb->fog_param[0];
+    pc.pf[3] = pb->fog_param[1];
+#ifdef NV2A_BACKEND_HAS_CARRY_FOG
+    memcpy(pc.cf, pb->carry_fog, sizeof pc.cf);
+#else
+    pc.cf[0] = pc.cf[1] = pc.cf[2] = 0.0f;
+    pc.cf[3] = 1.0f;
+#endif
+    /* The constants go up only when they changed, and while the copy that
+     * went up last is still in the buffer (not orphaned since). */
+    if (!s_prog_last_ok || s_prog_gen != s_ub.gen || memcmp(&pc, &s_prog_last, sizeof pc)) {
+        if (!ring_put(&s_ub, &pc, sizeof pc, (uint32_t)s_ub_align, &s_prog_off))
+            return;
+        s_prog_last = pc;
+        s_prog_gen = s_ub.gen;
+        s_prog_last_ok = 1;
+    }
+    glBindBufferRange(GL_UNIFORM_BUFFER, UB_P, s_ub.buf, s_prog_off, sizeof pc);
+
+    full_consts(b, &f);
+    fill_vp_alpha(&k, rs);
+    wbuf_fill(&k, rs, b);
+    if (!ub_put(UB_C, &k, sizeof k) || !ub_put(UB_F, &f, sizeof f))
+        return;
+    /* ub_put may have orphaned the buffer the constants are in. */
+    if (s_prog_gen != s_ub.gen) {
+        if (!ring_put(&s_ub, &pc, sizeof pc, (uint32_t)s_ub_align, &s_prog_off))
+            return;
+        s_prog_gen = s_ub.gen;
+        glBindBufferRange(GL_UNIFORM_BUFFER, UB_P, s_ub.buf, s_prog_off, sizeof pc);
+    }
+
+    glUseProgram(p->prog[w]);
+    clip_dist(1);
+    raster_clip(rs);
+    set_output_state(rs);
+    glDrawElements(GL_TRIANGLES, (GLsizei)pb->index_count, GL_UNSIGNED_INT,
+                   (const void *)(uintptr_t)ioff);
+    s_cur_rt->dirty = s_cur_rt->drawn = 1;
+    gl_check("draw_program");
+}
+
+static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
+{
+    const Nv2aRenderState *rs = b->state;
+    const GLsizei stride = sizeof(Nv2aVertex);
+    GLuint tex = 0;
+    Consts k;
+    uint32_t bytes = b->count * (uint32_t)sizeof(Nv2aVertex), off = 0;
+
+    if (b->program) {
+        draw_program(s, b);
+        return;
+    }
+    if (!b->count || !device_up() || !bind(s, rs))
+        return;
+    if (s_log_draws)
+        log_draw(b->full ? "combiner" : b->texture ? "textured" : "untextured", s, b);
+    if (b->full) {
+        s_path[2]++;
+        draw_full(b);
+        return;
+    }
+    if (!ring_put(&s_vb, b->vertices, bytes, 16, &off))
+        return;
+    attr(0, 3, GL_FLOAT, GL_FALSE, stride, off + offsetof(Nv2aVertex, x));
+    attr(1, 1, GL_FLOAT, GL_FALSE, stride, off + offsetof(Nv2aVertex, rhw));
+    attr(2, GL_BGRA, GL_UNSIGNED_BYTE, GL_TRUE, stride, off + offsetof(Nv2aVertex, diffuse));
+    attr(3, 2, GL_FLOAT, GL_FALSE, stride, off + offsetof(Nv2aVertex, u));
+    attr_mask(0xF);
+
+    if (b->texture) {
+        tex = tex_get(b->texture);
+        if (!tex)
+            s_path[3]++;
+    }
+    s_path[tex ? 0 : 1]++;
+
+    fill_vp_alpha(&k, rs);
+    k.tx[0] = tex ? 1.0f / (float)b->texture->width : 0.0f;
+    k.tx[1] = tex ? 1.0f / (float)b->texture->height : 0.0f;
+    wbuf_fill(&k, rs, b);
+    if (!ub_put(UB_C, &k, sizeof k))
+        return;
+
+    if (tex) {
+        tex_bind(0, GL_TEXTURE_2D, tex);
+        samp_bind(0, sampler(b->texture));
+        glUseProgram(wbuf_on(rs) ? s_p_tex_w : s_p_tex);
+    } else {
+        glUseProgram(wbuf_on(rs) ? s_p_col_w : s_p_col);
+    }
+    clip_dist(0);
+    raster_clip(rs);
+    set_output_state(rs);
+    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)b->count);
+    s_cur_rt->dirty = s_cur_rt->drawn = 1;
+    gl_check("draw");
+}
+
+/* ---- Shadow comparison (RECOMP_GPUBE_SHADOW) ------------------------------
+ *
+ * The CPU rasteriser drew the frame into guest memory and this back end drew
+ * the same input into its own surfaces. At each flip every surface drawn into
+ * is read back and compared with guest memory, RGB only (alpha of an X8
+ * surface means nothing). A frame that differs by more than a rounding step
+ * is written to logs/compare/ as three BMPs: the CPU's, this back end's and
+ * their difference (x4). Every 50 flips a summary, with the draws by path. */
+
+static uint32_t s_cmp_frames, s_cmp_bad, s_cmp_dumps, s_cmp_worst_px;
+static uint32_t s_cmp_worst_frame, s_cmp_worst_va;
+
+static void cmp_rgb(uint32_t px, uint32_t bpp, int *r, int *g, int *b)
+{
+    if (bpp == 4) {
+        *r = (px >> 16) & 0xFF; *g = (px >> 8) & 0xFF; *b = px & 0xFF;
+    } else {
+        *r = (int)d3d8_expand_channel((px >> 11) & 0x1F, 5);
+        *g = (int)d3d8_expand_channel((px >> 5) & 0x3F, 6);
+        *b = (int)d3d8_expand_channel(px & 0x1F, 5);
+    }
+}
+
+static uint32_t cmp_px(const uint8_t *row, uint32_t x, uint32_t bpp)
+{
+    return bpp == 4 ? ((const uint32_t *)row)[x] : ((const uint16_t *)row)[x];
+}
+
+/* 24-bit BMP of a w x h image; pixel(x, y) returns 0x00RRGGBB. */
+static void cmp_write_bmp(const char *path, uint32_t w, uint32_t h,
+                          const uint8_t *base, uint32_t pitch, uint32_t bpp,
+                          const uint8_t *base2, uint32_t pitch2)
+{
+    uint32_t row = w * 3, pad = (4 - (row & 3)) & 3, size = 54 + (row + pad) * h, x, y;
+    uint8_t hdr[54], *line;
+    FILE *f = fopen(path, "wb");
+
+    if (!f)
+        return;
+    memset(hdr, 0, sizeof hdr);
+    hdr[0] = 'B'; hdr[1] = 'M';
+    memcpy(hdr + 2, &size, 4);
+    hdr[10] = 54; hdr[14] = 40;
+    memcpy(hdr + 18, &w, 4);
+    memcpy(hdr + 22, &h, 4);
+    hdr[26] = 1; hdr[28] = 24;
+    fwrite(hdr, 1, 54, f);
+    line = (uint8_t *)calloc(1, row + pad);
+    for (y = h; y-- > 0;) {                     /* bottom-up */
+        const uint8_t *a = base + (size_t)y * pitch;
+        const uint8_t *b2 = base2 ? base2 + (size_t)y * pitch2 : NULL;
+        for (x = 0; x < w; x++) {
+            int r, g, b;
+            cmp_rgb(cmp_px(a, x, bpp), bpp, &r, &g, &b);
+            if (b2) {                           /* difference image */
+                int r2, g2, bb2;
+                cmp_rgb(cmp_px(b2, x, bpp), bpp, &r2, &g2, &bb2);
+                r = abs(r - r2) * 4; g = abs(g - g2) * 4; b = abs(b - bb2) * 4;
+                if (r > 255) r = 255;
+                if (g > 255) g = 255;
+                if (b > 255) b = 255;
+            }
+            if (line) {
+                line[x * 3 + 0] = (uint8_t)b;
+                line[x * 3 + 1] = (uint8_t)g;
+                line[x * 3 + 2] = (uint8_t)r;
+            }
+        }
+        if (line)
+            fwrite(line, 1, row + pad, f);
+    }
+    free(line);
+    fclose(f);
+}
+
+static void shadow_compare(Rt *r)
+{
+    const uint8_t *cpu = GUEST(r->va);
+    uint32_t cpu_pitch = r->pitch, gpu_pitch = r->w * r->bpp;
+    uint8_t *lin = NULL, *gpu;
+    uint32_t x, y, diff = 0, big = 0, maxd = 0;
+
+    gpu = (uint8_t *)malloc((size_t)gpu_pitch * r->h);
+    if (!gpu)
+        return;
+    /* The rasteriser's swizzled surface, row-major, to compare like for like. */
+    if (r->swz) {
+        lin = (uint8_t *)malloc((size_t)r->w * r->h * r->bpp);
+        if (!lin) {
+            free(gpu);
+            return;
+        }
+        rt_swz_copy(r, lin, r->w * r->bpp, 0);
+        cpu = lin;
+        cpu_pitch = r->w * r->bpp;
+    }
+    rt_read(r, gpu);
+    for (y = 0; y < r->h; y++) {
+        const uint8_t *a = cpu + (size_t)y * cpu_pitch;
+        const uint8_t *g = gpu + (size_t)y * gpu_pitch;
+        for (x = 0; x < r->w; x++) {
+            int r1, g1, b1, r2, g2, b2, d;
+            cmp_rgb(cmp_px(a, x, r->bpp), r->bpp, &r1, &g1, &b1);
+            cmp_rgb(cmp_px(g, x, r->bpp), r->bpp, &r2, &g2, &b2);
+            d = abs(r1 - r2);
+            if (abs(g1 - g2) > d) d = abs(g1 - g2);
+            if (abs(b1 - b2) > d) d = abs(b1 - b2);
+            if (d) diff++;
+            if (d > 8) big++;
+            if ((uint32_t)d > maxd) maxd = (uint32_t)d;
+        }
+    }
+    s_cmp_frames++;
+    if (big) {
+        s_cmp_bad++;
+        if (big > s_cmp_worst_px) {
+            s_cmp_worst_px = big;
+            s_cmp_worst_frame = s_frame;
+            s_cmp_worst_va = r->va;
+        }
+        /* The first differing frames, then one in every 100 and every frame
+         * that differs badly (an outlier is the interesting one), at most 40. */
+        if (s_cmp_dumps < 40 && (s_cmp_dumps < 6 || s_frame % 100 == 0 || big > 10000)) {
+            char p[160];
+            mkdir("logs", 0755);
+            mkdir("logs/compare", 0755);
+            snprintf(p, sizeof p, "logs/compare/f%05u_%08X_cpu.bmp", s_frame, r->va);
+            cmp_write_bmp(p, r->w, r->h, cpu, cpu_pitch, r->bpp, NULL, 0);
+            snprintf(p, sizeof p, "logs/compare/f%05u_%08X_gpu.bmp", s_frame, r->va);
+            cmp_write_bmp(p, r->w, r->h, gpu, gpu_pitch, r->bpp, NULL, 0);
+            snprintf(p, sizeof p, "logs/compare/f%05u_%08X_diff.bmp", s_frame, r->va);
+            cmp_write_bmp(p, r->w, r->h, cpu, cpu_pitch, r->bpp, gpu, gpu_pitch);
+            fprintf(stderr, "[GPUBE-SHADOW] frame %u surface %08X %ux%u: %u px differ, "
+                            "%u by more than 8, max %u -> logs/compare/f%05u_%08X_*.bmp\n",
+                    s_frame, r->va, r->w, r->h, diff, big, maxd, s_frame, r->va);
+            /* The next frame's draws, after the first difference and after
+             * every tenth dump. */
+            if (s_cmp_dumps % 10 == 0)
+                s_log_draws = 2;
+            s_cmp_dumps++;
+        }
+    }
+    free(gpu);
+    free(lin);
+}
+
+static void shadow_report(void)
+{
+    if (s_frame % 50)
+        return;
+    fprintf(stderr, "[GPUBE-SHADOW] %u surfaces compared, %u differ (worst: frame %u "
+                    "surface %08X, %u px); draws: %u textured, %u untextured, %u combiner, "
+                    "%u missing texture, %u missing stage texture\n",
+            s_cmp_frames, s_cmp_bad, s_cmp_worst_frame, s_cmp_worst_va, s_cmp_worst_px,
+            s_path[0], s_path[1], s_path[2], s_path[3], s_path[4]);
+    fflush(stderr);
+    s_cmp_frames = s_cmp_bad = s_cmp_worst_px = 0;
+    memset(s_path, 0, sizeof s_path);
+}
+
+static void be_flip(void)
+{
+    uint32_t i;
+
+    if (!s_ready)
+        return;
+    if (nv2a_backend_shadow()) {
+        /* s_log_draws: 2 = set during this frame's comparison, log the next
+         * one; 1 = that frame has been logged, stop. */
+        if (s_log_draws == 1) {
+            s_log_draws = 0;
+            fprintf(stderr, "[GPUBE-DRAW] --- end of frame %u\n", s_frame);
+        }
+        for (i = 0; i < MAX_RT; i++)
+            if (s_rt[i].tex && s_rt[i].drawn) {
+                shadow_compare(&s_rt[i]);
+                s_rt[i].drawn = 0;
+            }
+        if (s_log_draws == 2) {
+            s_log_draws = 1;
+            s_log_seq = 0;
+            fprintf(stderr, "[GPUBE-DRAW] --- draws of frame %u\n", s_frame + 1);
+        }
+        shadow_report();
+    }
+    for (i = 0; i < MAX_RT; i++)
+        if (s_rt[i].tex)
+            rt_queue(&s_rt[i]);
+    rt_complete_all();          /* one wait for the GPU, not one per surface */
+    /* Read the surface in again on the next draw: between frames the CPU
+     * may write it (image blits, a title clearing it by hand). */
+    s_cur_rt = NULL;
+    s_frame++;
+    if (texstat_on())
+        texstat_report();
+    if (s_check_tex && (s_frame % 100) == 0) {
+        fprintf(stderr, "[GPUBE-TEXCHECK] %u textures checked, %u mismatches\n",
+                s_check_tex, s_check_bad);
+        fflush(stderr);
+    }
+}
+
+/* A semaphore release: what the GPU drew before it is in memory when the
+ * title sees the release (D3D waits on it before it locks a surface). The
+ * current target is written back when it is left or at the flip, as before. */
+static void be_sync(void)
+{
+    if (s_ready)
+        rt_complete_all();
+}
+
+/* Vertex programs run here unless RECOMP_GPU_VSH=0 (the executor asks). */
+static const Nv2aBackend s_backend = { be_clear, be_draw, be_flip, be_sync,
+                                       NV2A_BACKEND_CAP_PROGRAM };
+
+/* No GL: hand the work back to the CPU rasteriser, from the next batch on.
+ * Called on the NV2A thread, between the executor's calls into this file. */
+static void be_fail(const char *why)
+{
+    fprintf(stderr, "[GPUBE] %s: the CPU rasteriser draws instead\n", why);
+    nv2a_backend_register(NULL);
+}
+
+void nightfire_gpu_backend_register(void)
+{
+    nv2a_backend_register(&s_backend);
+    fprintf(stderr, "[GPUBE] GL back end registered\n");
+}
