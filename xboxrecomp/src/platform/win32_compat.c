@@ -5,7 +5,7 @@
  * (threads/events/mutexes/atomics/heap/timers) -- it carries no Xbox
  * semantics. The Xbox kernel HLE in src/kernel builds on top of it.
  *
- * POSIX (Linux/MacOS) only.
+ * POSIX (Linux/MacOS) and Horizon (Switch homebrew, newlib + libnx) only.
  */
 
 #if !defined(_WIN32)
@@ -28,13 +28,26 @@
 #include <unistd.h>
 #include <sched.h>
 #include <fenv.h>
+#if defined(__SWITCH__)
+/* Horizon: no mmap. Memory is kernel objects mapped at chosen addresses
+ * (see "Virtual memory on Horizon" below). Only the kernel headers are
+ * pulled in -- the rest of libnx's names would collide with the Win32
+ * vocabulary. */
+#include <switch/types.h>
+#include <switch/result.h>
+#include <switch/kernel/svc.h>
+#include <switch/kernel/virtmem.h>
+#include <switch/runtime/env.h>
+#include <malloc.h>
+#else
 #include <sys/mman.h>
+#endif
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
-#else
+#elif !defined(__SWITCH__)
 #include <sys/sysinfo.h>
 #endif
 
@@ -71,9 +84,20 @@ LONGLONG InterlockedCompareExchange64(volatile LONGLONG *p, LONGLONG xchg, LONGL
     return cmp;
 }
 
+/* Cores the process may run on. Horizon gives an application cores 0-2
+ * (core 3 is the system's) and newlib has no sysconf. */
+static long host_cpu_count(void)
+{
+#if defined(__SWITCH__)
+    return 3;
+#else
+    return sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+}
+
 VOID GetSystemInfo(SYSTEM_INFO *si)
 {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    long n = host_cpu_count();
     si->dwNumberOfProcessors = n > 0 ? (DWORD)n : 1;
 }
 
@@ -314,6 +338,9 @@ typedef struct w32_object {
     int             fd;
     SIZE_T          map_size;
     char           *file_path;
+#if defined(__SWITCH__)
+    uintptr_t       nx_view0;      /* file mapping: its first view */
+#endif
 } w32_object;
 
 /* pseudo handles for "current thread"/"current process" */
@@ -735,7 +762,7 @@ static DWORD_PTR process_mask_capture(void)
     }
 #endif
     if (!mask) {
-        long n = sysconf(_SC_NPROCESSORS_ONLN);
+        long n = host_cpu_count();
         if (n < 1) n = 1;
         if (n >= (long)(8 * sizeof mask)) n = (long)(8 * sizeof mask) - 1;
         mask = ((DWORD_PTR)1 << n) - 1;
@@ -796,6 +823,13 @@ HANDLE CreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T stackSize,
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);
+#if defined(__SWITCH__)
+    /* Recompiled code nests host calls as deep as the guest nests its own,
+     * and Horizon's default thread stack is a fraction of the 8 MB a Linux
+     * thread gets (flatout2-sw). */
+    if (stackSize < 8u * 1024 * 1024)
+        stackSize = 8u * 1024 * 1024;
+#endif
     if (stackSize)
         pthread_attr_setstacksize(&attr, stackSize < 65536 ? 65536 : stackSize);
 
@@ -1178,6 +1212,235 @@ SIZE_T HeapSize(HANDLE heap, DWORD flags, LPCVOID mem)
 /* Virtual memory                                                        */
 /* ===================================================================== */
 
+void view_register(void *addr, size_t len);
+size_t view_take(const void *addr);
+#if defined(__SWITCH__)
+/* Virtual memory on Horizon (from flatout2-sw's toolkit).
+ *
+ * Win32 semantics, which is what xbox_memory_layout.c is written against:
+ *
+ *   MEM_RESERVE         address space only, taken from libnx's ASLR region
+ *                       as a reservation so nothing else is placed there.
+ *                       The first reservation is widened to 4 GB + 64 KB:
+ *                       every guest aperture (0x80000000, 0xF0000000,
+ *                       0xFD000000...) must land at base + VA.
+ *   MEM_COMMIT at addr  code memory: a heap block wrapped in a code-memory
+ *                       object (svcCreateCodeMemory), its owner view mapped
+ *                       read-write at the address (svcControlCodeMemory
+ *                       MapOwner) -- the mechanism JIT homebrew uses.
+ *                       svcCreateSharedMemory is not granted to homebrew
+ *                       (Eden 0x4201, the console kills the process) and
+ *                       svcMapPhysicalMemory needs a resource it does not
+ *                       have (0xFA01).
+ *   MEM_COMMIT, no addr the heap, page aligned.
+ *   file mapping        the first view is fresh code memory; a later view
+ *                       (the RAM mirrors, the tiled aperture) maps the first
+ *                       one's pages again with svcMapProcessMemory on our own
+ *                       process, or fails where the loader does not grant it,
+ *                       and the memory layout carries on without that view.
+ *
+ * Protection changes are accepted and ignored: nothing on this host traps
+ * faults (the device registers go through the MMIO accessors instead). */
+typedef struct {
+    uintptr_t addr;
+    size_t    len;
+    Handle    cm;           /* code-memory object; 0 for heap and aliases */
+    int       heap;
+    void     *src;          /* code memory: the heap block behind the view */
+    uintptr_t alias_of;     /* svcMapProcessMemory view: the address it mirrors */
+} nx_region;
+
+#define NX_MAX_REGIONS 256
+static nx_region       s_nx[NX_MAX_REGIONS];
+static pthread_mutex_t s_nx_lock = PTHREAD_MUTEX_INITIALIZER;
+static int             s_nx_first_reserve = 1;
+
+static size_t nx_page(size_t n) { return (n + 0xFFFu) & ~(size_t)0xFFFu; }
+
+static nx_region *nx_find(uintptr_t addr)
+{
+    for (int i = 0; i < NX_MAX_REGIONS; i++)
+        if (s_nx[i].len && addr >= s_nx[i].addr && addr < s_nx[i].addr + s_nx[i].len)
+            return &s_nx[i];
+    return NULL;
+}
+
+static nx_region *nx_add(uintptr_t addr, size_t len)
+{
+    for (int i = 0; i < NX_MAX_REGIONS; i++)
+        if (!s_nx[i].len) {
+            memset(&s_nx[i], 0, sizeof s_nx[i]);
+            s_nx[i].addr = addr;
+            s_nx[i].len = len;
+            return &s_nx[i];
+        }
+    fprintf(stderr, "  [NX] region table full (%d)\n", NX_MAX_REGIONS);
+    return NULL;
+}
+
+/* Fresh zeroed memory at `a`. */
+static int nx_commit(uintptr_t a, size_t len)
+{
+    static int said;
+    Handle cm = 0;
+    Result rc;
+    void *src;
+    nx_region *r;
+
+    if (!said++)
+        fprintf(stderr, "  [NX] syscall hints: CreateCodeMemory %d ControlCodeMemory %d"
+                        " MapProcessMemory %d\n", envIsSyscallHinted(0x4B),
+                envIsSyscallHinted(0x4C), envIsSyscallHinted(0x74));
+    src = memalign(0x1000, len);
+    if (!src) {
+        fprintf(stderr, "  [NX] out of heap for %zu KB at %p\n", len / 1024, (void *)a);
+        return 0;
+    }
+    rc = svcCreateCodeMemory(&cm, src, len);
+    if (R_SUCCEEDED(rc))
+        rc = svcControlCodeMemory(cm, CodeMapOperation_MapOwner, (void *)a, len, Perm_Rw);
+    if (R_FAILED(rc) || !(r = nx_add(a, len))) {
+        fprintf(stderr, "  [NX] code-memory view of %zu KB at %p failed: 0x%X\n",
+                len / 1024, (void *)a, rc);
+        if (R_SUCCEEDED(rc))
+            svcControlCodeMemory(cm, CodeMapOperation_UnmapOwner, (void *)a, len, 0);
+        if (cm) svcCloseHandle(cm);
+        free(src);
+        return 0;
+    }
+    memset((void *)a, 0, len);
+    r->cm = cm;
+    r->src = src;
+    return 1;
+}
+
+static void nx_unmap(nx_region *r)
+{
+    if (r->alias_of) {
+        svcUnmapProcessMemory((void *)r->addr, envGetOwnProcessHandle(),
+                              (u64)r->alias_of, r->len);
+    } else if (r->cm) {
+        svcControlCodeMemory(r->cm, CodeMapOperation_UnmapOwner,
+                             (void *)r->addr, r->len, 0);
+        svcCloseHandle(r->cm);
+    }
+}
+
+LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD allocationType, DWORD protect)
+{
+    size_t len = nx_page(size);
+    (void)protect;
+
+    if (!len) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; }
+    pthread_mutex_lock(&s_nx_lock);
+
+    if (!address && !(allocationType & MEM_COMMIT)) {           /* reserve */
+        size_t want = len;
+        void *at;
+        if (s_nx_first_reserve) {
+            s_nx_first_reserve = 0;
+            if (want < 0x100010000ull) want = 0x100010000ull;
+        }
+        virtmemLock();
+        at = virtmemFindAslr(want, 0x10000);
+        if (at) virtmemAddReservation(at, want);
+        virtmemUnlock();
+        pthread_mutex_unlock(&s_nx_lock);
+        if (!at) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+        fprintf(stderr, "  [NX] reserved %zu MB at %p\n", want >> 20, at);
+        return at;
+    }
+
+    if (!address) {                                             /* heap */
+        void *p = memalign(0x1000, len);
+        nx_region *r = p ? nx_add((uintptr_t)p, len) : NULL;
+        if (r) {
+            memset(p, 0, len);
+            r->heap = 1;
+            view_register(p, len);
+        } else if (p) {
+            free(p);
+            p = NULL;
+        }
+        pthread_mutex_unlock(&s_nx_lock);
+        if (!p) SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return p;
+    }
+
+    if (!(allocationType & MEM_COMMIT)) {                       /* reserve at addr */
+        pthread_mutex_unlock(&s_nx_lock);
+        return address;         /* inside our own reservation: nothing to do */
+    }
+
+    {                                                           /* commit at addr */
+        uintptr_t a = (uintptr_t)address & ~(uintptr_t)0xFFF;
+        nx_region *r = nx_find(a);
+
+        if (r && a + len <= r->addr + r->len) {                 /* already there */
+            pthread_mutex_unlock(&s_nx_lock);
+            return address;
+        }
+        if (!nx_commit(a, len)) {
+            pthread_mutex_unlock(&s_nx_lock);
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return NULL;
+        }
+        view_register((void *)a, len);
+        pthread_mutex_unlock(&s_nx_lock);
+        return (LPVOID)a;
+    }
+}
+
+BOOL VirtualFree(LPVOID address, SIZE_T size, DWORD freeType)
+{
+    nx_region *r;
+    (void)size;
+
+    if (!(freeType & MEM_RELEASE))
+        return TRUE;                              /* decommit: keep it */
+    pthread_mutex_lock(&s_nx_lock);
+    r = nx_find((uintptr_t)address);
+    if (r && r->addr == (uintptr_t)address) {
+        view_take(address);
+        nx_unmap(r);
+        if (r->heap)
+            free((void *)r->addr);
+        else
+            free(r->src);
+        memset(r, 0, sizeof *r);
+    }
+    /* Releasing a slice of a reservation (to map a view into it) is a
+     * no-op here: reservations are bookkeeping, and the view maps over it. */
+    pthread_mutex_unlock(&s_nx_lock);
+    return TRUE;
+}
+
+BOOL VirtualProtect(LPVOID address, SIZE_T size, DWORD newProtect, PDWORD oldProtect)
+{
+    (void)address; (void)size; (void)newProtect;
+    if (oldProtect) *oldProtect = PAGE_READWRITE;
+    return TRUE;
+}
+
+/* Every view unmapped and every code-memory object closed, aliases first,
+ * so their heap blocks are plain heap again for the next NRO hbloader
+ * loads into this process (platform glue, on the way out). Called with
+ * every other thread paused: no lock is taken and nothing is freed -- a
+ * paused thread may hold the allocator's lock, and the next program starts
+ * a fresh heap anyway. */
+void xbox_nx_release_memory(void)
+{
+    int pass, n = 0;
+    for (pass = 0; pass < 2; pass++)
+        for (int i = 0; i < NX_MAX_REGIONS; i++)
+            if (s_nx[i].len && !s_nx[i].heap && (s_nx[i].alias_of != 0) == (pass == 0)) {
+                nx_unmap(&s_nx[i]);
+                memset(&s_nx[i], 0, sizeof s_nx[i]);
+                n++;
+            }
+    fprintf(stderr, "  [NX] %d guest memory views released\n", n);
+}
+#else
 static int prot_from_page(DWORD protect)
 {
     switch (protect & 0xFF) {
@@ -1241,8 +1504,6 @@ static void *mach_map_fixed(void *address, size_t size, int prot)
  * alone -- UnmapViewOfFile takes no length and VirtualFree(MEM_RELEASE) is
  * documented to take size 0 -- so the length has to be recoverable here or
  * munmap cannot be called at all. */
-void view_register(void *addr, size_t len);
-size_t view_take(const void *addr);
 
 LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD allocationType, DWORD protect)
 {
@@ -1312,6 +1573,7 @@ BOOL VirtualProtect(LPVOID address, SIZE_T size, DWORD newProtect, PDWORD oldPro
     if (oldProtect) *oldProtect = PAGE_READWRITE;
     return mprotect(address, size, prot_from_page(newProtect)) == 0;
 }
+#endif /* __SWITCH__ */
 
 /* ===================================================================== */
 /* Time                                                                  */
@@ -1727,6 +1989,100 @@ size_t view_take(const void *addr)
     return len;
 }
 
+#if defined(__SWITCH__)
+/* File mappings on Horizon: see "Virtual memory on Horizon" above. No object
+ * to share: the first view is fresh memory, later views alias it. */
+HANDLE CreateFileMappingA(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD protect,
+                          DWORD maxSizeHigh, DWORD maxSizeLow, LPCSTR name)
+{
+    SIZE_T size = ((SIZE_T)maxSizeHigh << 32) | maxSizeLow;
+    w32_object *o;
+
+    (void)file; (void)sa; (void)protect; (void)name;
+    if (!size) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; }
+    o = obj_alloc(K_FILEMAP);
+    o->fd       = -1;
+    o->map_size = size;
+    return (HANDLE)o;
+}
+
+HANDLE CreateFileMappingW(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD protect,
+                          DWORD maxSizeHigh, DWORD maxSizeLow, LPCWSTR name)
+{
+    (void)name;
+    return CreateFileMappingA(file, sa, protect, maxSizeHigh, maxSizeLow, NULL);
+}
+
+LPVOID MapViewOfFileEx(HANDLE mapping, DWORD access, DWORD offHigh, DWORD offLow,
+                       SIZE_T count, LPVOID baseAddr)
+{
+    w32_object *o = (w32_object *)mapping;
+    size_t len;
+    uintptr_t at;
+
+    (void)access;
+    if (!o || o->kind != K_FILEMAP) { SetLastError(ERROR_INVALID_HANDLE); return NULL; }
+    if (offHigh || offLow) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; }
+    len = nx_page(count ? count : o->map_size);
+    pthread_mutex_lock(&s_nx_lock);
+    at = (uintptr_t)baseAddr;
+    if (!at) {
+        virtmemLock();
+        at = (uintptr_t)virtmemFindAslr(len, 0x10000);
+        if (at) virtmemAddReservation((void *)at, len);
+        virtmemUnlock();
+    }
+    if (o->nx_view0) {
+        /* A second view has to be the same memory: the Xbox reaches RAM at
+         * 0x00000000 and again at 0x80000000, and a title writes through one
+         * and reads through the other (NFSU2 read a stale 0xAAAAAAAA through
+         * 0x80xxxxxx on hardware without it). svcMapProcessMemory on our own
+         * process maps the first view's pages again. */
+        static int said;
+        Result rc = (Result)-1;
+        nx_region *r;
+        if (at && envIsSyscallHinted(0x74))
+            rc = svcMapProcessMemory((void *)at, envGetOwnProcessHandle(),
+                                     (u64)o->nx_view0, len);
+        if (R_SUCCEEDED(rc) && (r = nx_add(at, len)) != NULL) {
+            r->alias_of = o->nx_view0;
+            if (!said++)
+                fprintf(stderr, "  [NX] aliasing views with svcMapProcessMemory\n");
+            view_register((void *)at, len);
+            pthread_mutex_unlock(&s_nx_lock);
+            return (LPVOID)at;
+        }
+        if (R_SUCCEEDED(rc))
+            svcUnmapProcessMemory((void *)at, envGetOwnProcessHandle(),
+                                  (u64)o->nx_view0, len);
+        if (!said++)
+            fprintf(stderr, "  [NX] second view of a mapping refused (0x%X): this host"
+                    " cannot alias memory\n", rc);
+        pthread_mutex_unlock(&s_nx_lock);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    if (!at || !nx_commit(at, len)) {
+        pthread_mutex_unlock(&s_nx_lock);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    o->nx_view0 = at;
+    view_register((void *)at, len);
+    pthread_mutex_unlock(&s_nx_lock);
+    return (LPVOID)at;
+}
+
+LPVOID MapViewOfFile(HANDLE mapping, DWORD access, DWORD offHigh, DWORD offLow, SIZE_T count)
+{
+    return MapViewOfFileEx(mapping, access, offHigh, offLow, count, NULL);
+}
+
+BOOL UnmapViewOfFile(LPCVOID baseAddr)
+{
+    return VirtualFree((LPVOID)baseAddr, 0, MEM_RELEASE);
+}
+#else
 /* An unnamed file descriptor that ftruncate and mmap both accept. Linux has
  * memfd_create for this; elsewhere an immediately-unlinked temp file does. */
 static int anon_map_fd(const char *name)
@@ -1842,6 +2198,7 @@ BOOL UnmapViewOfFile(LPCVOID baseAddr)
     if (len == 0) return FALSE;
     return munmap((void *)baseAddr, len) == 0;
 }
+#endif /* __SWITCH__ */
 
 /* ===================================================================== */
 /* VirtualQuery                                                           */
@@ -1911,7 +2268,17 @@ SIZE_T VirtualQuery(LPCVOID address, PMEMORY_BASIC_INFORMATION buffer, SIZE_T le
 BOOL GlobalMemoryStatusEx(LPMEMORYSTATUSEX b)
 {
     if (!b) return FALSE;
-#if defined(__APPLE__)
+#if defined(__SWITCH__)
+    {
+        u64 total = 0, used = 0;
+        svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+        b->ullTotalPhys = total;
+        b->ullAvailPhys = total > used ? total - used : 0;
+        b->ullTotalPageFile = b->ullTotalPhys;
+        b->ullAvailPageFile = b->ullAvailPhys;
+    }
+#elif defined(__APPLE__)
     /* Darwin has no sysinfo(2): physical memory comes from sysctl hw.memsize,
      * swap from vm.swapusage, the free page count from the Mach VM statistics. */
     uint64_t memsize = 0;
@@ -1968,7 +2335,11 @@ void *_aligned_malloc(SIZE_T size, SIZE_T alignment)
     SIZE_T a = sizeof(void *);
     while (a < alignment) a <<= 1;
     void *p = NULL;
+#if defined(__SWITCH__)
+    p = memalign(a, size ? size : 1);   /* newlib has no posix_memalign */
+#else
     if (posix_memalign(&p, a, size ? size : 1) != 0) return NULL;
+#endif
     return p;
 }
 
@@ -2020,6 +2391,24 @@ WCHAR *xbox_wcscpy(WCHAR *dst, const WCHAR *src)
 /* ===================================================================== */
 /* Time conversion                                                        */
 /* ===================================================================== */
+
+#if defined(__SWITCH__)
+/* newlib has no timegm. UTC calendar date to seconds since 1970, from the
+ * civil-from-days inverse (proleptic Gregorian calendar). */
+static time_t timegm(const struct tm *tm)
+{
+    long long y = (long long)tm->tm_year + 1900, m = tm->tm_mon + 1, d = tm->tm_mday;
+    long long era, yoe, doy, doe, days;
+
+    y -= m <= 2;
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = y - era * 400;
+    doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    days = era * 146097 + doe - 719468;
+    return (time_t)(days * 86400 + tm->tm_hour * 3600 + tm->tm_min * 60 + tm->tm_sec);
+}
+#endif
 
 BOOL SystemTimeToFileTime(const SYSTEMTIME *st, LPFILETIME ft)
 {

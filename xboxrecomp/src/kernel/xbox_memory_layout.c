@@ -2148,7 +2148,7 @@ static LONG CALLBACK watch_veh(PEXCEPTION_POINTERS ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__SWITCH__)
 /* POSIX: no single-step from a signal handler on arm64, so the trap is
  * "fault, unprotect, re-protect later". The fault names the writer: lifted
  * calls are native calls, so the host stack at the fault is the guest call
@@ -2326,6 +2326,9 @@ static int watch_posix_arm(void)
     fflush(stderr);
     return 1;
 }
+#elif defined(__SWITCH__)
+/* Horizon has no fault signals to trap the page with. */
+static int watch_posix_arm(void) { return 0; }
 #endif /* !_WIN32 */
 
 /* The target, which may be reached through pointers that do not exist yet.
@@ -2890,6 +2893,8 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         long host_page;
         GetSystemInfo(&si);
         host_page = (long)si.dwPageSize;
+#elif defined(__SWITCH__)
+        long host_page = 4096;          /* Horizon pages are 4 KB */
 #else
         long host_page = sysconf(_SC_PAGESIZE);
 #endif

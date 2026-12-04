@@ -1075,6 +1075,87 @@ static NTSTATUS errno_to_status(int e)
     }
 }
 
+/* The descriptor of a directory handle on hosts that cannot open() one. */
+#define XBOX_DIR_FD (-2)
+
+#if defined(__SWITCH__)
+#include <pthread.h>
+
+/* File I/O never touches guest memory directly on Horizon (flatout2-sw,
+ * nfsu2-sw, confirmed on hardware there).
+ *
+ * Guest RAM is code memory (svcCreateCodeMemory + MapOwner), and a read() or
+ * write() on the SD card hands its buffer to the fs service over IPC. Small
+ * reads into buffers that do not start on a page froze the console (ams.mitm,
+ * which fronts the SD card, aborted on the same path); Eden does not check
+ * IPC buffers. Everything goes through an ordinary .bss buffer instead. */
+#define XBOX_IO_BOUNCE (256u * 1024u)
+static char s_io_bounce[XBOX_IO_BOUNCE] __attribute__((aligned(0x1000)));
+static pthread_mutex_t s_io_bounce_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static ssize_t host_read(int fd, void *buf, size_t len)
+{
+    size_t done = 0;
+
+    pthread_mutex_lock(&s_io_bounce_lock);
+    while (done < len) {
+        size_t want = len - done < XBOX_IO_BOUNCE ? len - done : XBOX_IO_BOUNCE;
+        ssize_t n = read(fd, s_io_bounce, want);
+        if (n < 0) {
+            if (!done) {
+                pthread_mutex_unlock(&s_io_bounce_lock);
+                return -1;
+            }
+            break;
+        }
+        memcpy((char *)buf + done, s_io_bounce, (size_t)n);
+        done += (size_t)n;
+        if ((size_t)n < want)
+            break;                          /* end of file */
+    }
+    pthread_mutex_unlock(&s_io_bounce_lock);
+    return (ssize_t)done;
+}
+
+static ssize_t host_write(int fd, const void *buf, size_t len)
+{
+    size_t done = 0;
+
+    pthread_mutex_lock(&s_io_bounce_lock);
+    while (done < len) {
+        size_t want = len - done < XBOX_IO_BOUNCE ? len - done : XBOX_IO_BOUNCE;
+        ssize_t n;
+        memcpy(s_io_bounce, (const char *)buf + done, want);
+        n = write(fd, s_io_bounce, want);
+        if (n < 0) {
+            if (!done) {
+                pthread_mutex_unlock(&s_io_bounce_lock);
+                return -1;
+            }
+            break;
+        }
+        done += (size_t)n;
+        if ((size_t)n < want)
+            break;
+    }
+    pthread_mutex_unlock(&s_io_bounce_lock);
+    return (ssize_t)done;
+}
+#else
+#define host_read  read
+#define host_write write
+#endif
+
+/* fstat, or stat of the handle's path for a directory handle. */
+static int handle_stat(HANDLE h, int fd, struct stat *st)
+{
+    if (fd == XBOX_DIR_FD) {
+        const char *p = w32_handle_path(h);
+        return p ? stat(p, st) : -1;
+    }
+    return fstat(fd, st);
+}
+
 NTSTATUS __stdcall xbox_NtCreateFile(
     PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
     PXBOX_OBJECT_ATTRIBUTES ObjectAttributes, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
@@ -1112,7 +1193,23 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
         if (CreateDisposition == XBOX_FILE_CREATE || CreateDisposition == XBOX_FILE_OPEN_IF)
             mkdir(host_path, 0755);   /* EEXIST is fine */
+#if defined(__SWITCH__)
+        /* Horizon's filesystem layer cannot open() a directory. A directory
+         * handle only needs its path (enumeration uses opendir on it), so it
+         * gets a descriptor that names no file; the calls that would fstat
+         * it stat the path instead (handle_stat). */
+        {
+            struct stat dst;
+            if (stat(host_path, &dst) == 0 && S_ISDIR(dst.st_mode)) {
+                fd = XBOX_DIR_FD;
+            } else {
+                errno = ENOENT;
+                fd = -1;
+            }
+        }
+#else
         fd = open(host_path, O_RDONLY | O_DIRECTORY);
+#endif
     } else {
         int flags = posix_open_flags(DesiredAccess, CreateDisposition);
         struct stat st;
@@ -1129,7 +1226,7 @@ NTSTATUS __stdcall xbox_NtCreateFile(
         }
     }
 
-    if (fd < 0) {
+    if (fd < 0 && fd != XBOX_DIR_FD) {
         int e = errno;
         NTSTATUS st = errno_to_status(e);
         /* ENOENT covers a missing file and a missing directory alike. The
@@ -1180,7 +1277,7 @@ NTSTATUS __stdcall xbox_NtReadFile(
     if (ByteOffset && ByteOffset->QuadPart >= 0)
         lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
 
-    ssize_t n = read(fd, Buffer, Length);
+    ssize_t n = host_read(fd, Buffer, Length);
     if (n < 0) {
         XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p) errno=%d", FileHandle, errno);
         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
@@ -1217,7 +1314,7 @@ NTSTATUS __stdcall xbox_NtWriteFile(
     if (ByteOffset && ByteOffset->QuadPart >= 0)
         lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
 
-    ssize_t n = write(fd, Buffer, Length);
+    ssize_t n = host_write(fd, Buffer, Length);
     if (n < 0) {
         XBOX_TRACE(XBOX_LOG_FILE, "NtWriteFile(handle=%p) errno=%d", FileHandle, errno);
         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
@@ -1266,7 +1363,7 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
         return STATUS_INVALID_PARAMETER;
 
     int fd = w32_handle_fd(FileHandle);
-    if (fd < 0)
+    if (fd < 0 && fd != XBOX_DIR_FD)
         return STATUS_INVALID_HANDLE;
 
     struct stat st;
@@ -1274,7 +1371,7 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
         /* Not for a position query: XAPI SetEndOfFile makes one before it
          * sets the end of file, and a pending overwrite must survive it. */
         overwrite_settle(fd);
-        if (fstat(fd, &st) != 0)
+        if (handle_stat(FileHandle, fd, &st) != 0)
             return STATUS_UNSUCCESSFUL;
     }
 
@@ -1495,7 +1592,12 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
              * XBOX_SECTORS_PER_CLUSTER above. */
             info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
             info->SectorsPerAllocationUnit = XBOX_SECTORS_PER_CLUSTER;
+#if defined(__SWITCH__)
+            (void)vfs;
+            if (0) {                    /* newlib has no fstatvfs */
+#else
             if (fd >= 0 && fstatvfs(fd, &vfs) == 0) {
+#endif
                 ULONGLONG cs = (ULONGLONG)info->BytesPerSector * info->SectorsPerAllocationUnit;
                 ULONGLONG total = (ULONGLONG)vfs.f_blocks * vfs.f_frsize;
                 ULONGLONG avail = (ULONGLONG)vfs.f_bavail * vfs.f_frsize;

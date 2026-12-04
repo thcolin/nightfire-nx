@@ -226,6 +226,44 @@ extern RECOMP_TLS uint32_t g_seh_ebp;
 #include <intrin.h>
 #define RECOMP_ATOMIC_ADD32(p, v)     ((uint32_t)_InterlockedExchangeAdd((volatile long *)(p), (long)(v)))
 #define RECOMP_ATOMIC_CAS32(p, cmp, val)     ((uint32_t)_InterlockedCompareExchange((volatile long *)(p),                                            (long)(val), (long)(cmp)))
+#elif defined(__aarch64__)
+/* x86 does a lock-prefixed read-modify-write at any address; AArch64's
+ * exclusive atomics take an alignment fault on one that is not naturally
+ * aligned -- and titles do it: NFSU2's XNet does an interlocked OR on a field
+ * at ...306, which kills the process on a Switch (from flatout2-sw's
+ * toolkit; Eden does not model the fault, Apple's cores tolerate it).
+ * Aligned addresses keep the real atomic; a misaligned one goes through a
+ * single spinlock, atomic against every other misaligned access -- the only
+ * kind that can reach the same bytes, short of overlapping aligned ones. */
+#include <string.h>
+__attribute__((weak)) volatile int g_recomp_unaligned_atomic_lock;
+static inline uint32_t recomp_unaligned_rmw32(volatile void *p, int cas,
+                                              uint32_t cmp, uint32_t val)
+{
+    uint32_t old, nv;
+    while (__atomic_exchange_n(&g_recomp_unaligned_atomic_lock, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&g_recomp_unaligned_atomic_lock, __ATOMIC_RELAXED)) { }
+    memcpy(&old, (const void *)p, 4);
+    nv = cas ? val : old + val;
+    if (!cas || old == cmp)
+        memcpy((void *)p, &nv, 4);
+    __atomic_store_n(&g_recomp_unaligned_atomic_lock, 0, __ATOMIC_RELEASE);
+    return old;
+}
+static inline uint32_t recomp_atomic_add32(volatile void *p, uint32_t v)
+{
+    if (__builtin_expect(((uintptr_t)p & 3u) == 0, 1))
+        return __sync_fetch_and_add((volatile uint32_t *)p, v);
+    return recomp_unaligned_rmw32(p, 0, 0, v);
+}
+static inline uint32_t recomp_atomic_cas32(volatile void *p, uint32_t cmp, uint32_t val)
+{
+    if (__builtin_expect(((uintptr_t)p & 3u) == 0, 1))
+        return __sync_val_compare_and_swap((volatile uint32_t *)p, cmp, val);
+    return recomp_unaligned_rmw32(p, 1, cmp, val);
+}
+#define RECOMP_ATOMIC_ADD32(p, v)         recomp_atomic_add32((volatile void *)(uintptr_t)(p), (uint32_t)(v))
+#define RECOMP_ATOMIC_CAS32(p, cmp, val)  recomp_atomic_cas32((volatile void *)(uintptr_t)(p), (uint32_t)(cmp), (uint32_t)(val))
 #else
 #define RECOMP_ATOMIC_ADD32(p, v)     ((uint32_t)__sync_fetch_and_add((volatile uint32_t *)(p), (uint32_t)(v)))
 #define RECOMP_ATOMIC_CAS32(p, cmp, val)     ((uint32_t)__sync_val_compare_and_swap((volatile uint32_t *)(p),                                            (uint32_t)(cmp), (uint32_t)(val)))

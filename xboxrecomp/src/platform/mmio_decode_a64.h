@@ -26,7 +26,7 @@
 
 #include <stdint.h>
 
-#if defined(__aarch64__) && !defined(_WIN32)
+#if defined(__aarch64__) && !defined(_WIN32) && !defined(__SWITCH__)
 
 #if defined(__APPLE__)
 #include <sys/ucontext.h>
@@ -247,5 +247,5 @@ static inline int mmio_emulate_a64(ucontext_t *uc, uint32_t off, void *dev,
     return 0;
 }
 
-#endif /* __aarch64__ && !_WIN32 */
+#endif /* __aarch64__ && !_WIN32 && !__SWITCH__ */
 #endif /* MMIO_DECODE_A64_H */

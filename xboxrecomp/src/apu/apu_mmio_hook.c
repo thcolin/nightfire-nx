@@ -120,7 +120,7 @@ bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
 
 #endif /* _WIN32 */
 
-#if !defined(_WIN32) && defined(__aarch64__)
+#if !defined(_WIN32) && defined(__aarch64__) && !defined(__SWITCH__)
 /* POSIX arm64: the same hook over sigaction + ucontext, with the A64 decoder
  * (src/platform/mmio_decode_a64.h). The host's fault handler reaches it
  * through xbox_PosixMmioFault before it reports a crash. */

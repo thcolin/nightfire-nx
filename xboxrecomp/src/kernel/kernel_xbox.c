@@ -192,8 +192,14 @@ static void tz_init(void)
         time_t now = time(NULL);
         struct tm lt;
         tzset();
+#if defined(__SWITCH__)
+        /* newlib's struct tm has no tm_gmtoff: seconds west of UTC. */
+        (void)now; (void)lt;
+        s_tz.bias = (int32_t)(_timezone / 60);
+#else
         if (localtime_r(&now, &lt))
             s_tz.bias = (int32_t)(-lt.tm_gmtoff / 60);
+#endif
         tz_name4(s_tz.std_name, tzname[0]);
         tz_name4(s_tz.dlt_name, tzname[1]);
     }

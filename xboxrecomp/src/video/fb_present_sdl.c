@@ -41,7 +41,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(__SWITCH__)
 #include <sys/resource.h>
+#endif
 #include <time.h>
 
 #include "video_player.h"
@@ -246,15 +248,20 @@ static int start_guest(void)
 {
     pthread_attr_t attr;
     pthread_t th;
-    struct rlimit rl;
     size_t stack = 64u << 20;
     int rc;
 
     /* At least the main thread's stack (8 MB by default), and generously
-     * more: lifted code recurses on the native stack. */
-    if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY
-            && rl.rlim_cur > stack)
-        stack = (size_t)rl.rlim_cur;
+     * more: lifted code recurses on the native stack. Horizon has no
+     * rlimits: 64 MB from the heap. */
+#if !defined(__SWITCH__)
+    {
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY
+                && rl.rlim_cur > stack)
+            stack = (size_t)rl.rlim_cur;
+    }
+#endif
 
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, stack);
