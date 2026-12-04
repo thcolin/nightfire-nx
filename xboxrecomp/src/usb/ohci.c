@@ -22,10 +22,13 @@
 /* Where the registers can be trapped. They are answered by faulting on the
  * aperture and decoding the instruction that touched it: the x86-64 decoder
  * under a Win32 VEH, or the A64 decoder under a POSIX SIGBUS/SIGSEGV
- * handler. A host with neither leaves the model off (see xbox_OhciInit). */
+ * handler. Horizon has no fault signals: there the title's XPP code, lifted
+ * with --mmio-sections XPP, reaches the model through xbox_OhciMmioRead/
+ * Write instead. A host with none of these leaves the model off (see
+ * xbox_OhciInit). */
 #if defined(_WIN32)
 #  define OHCI_TRAP_WIN32 1
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) && !defined(__SWITCH__)
 #  define OHCI_TRAP_POSIX_A64 1
 #endif
 
@@ -1394,7 +1397,7 @@ void xbox_OhciInit(void)
         if ((unsigned)s_npads > s_ndp)
             s_ndp = (unsigned)s_npads;      /* a port for every pad */
     }
-#if !defined(OHCI_TRAP_WIN32) && !defined(OHCI_TRAP_POSIX_A64)
+#if !defined(OHCI_TRAP_WIN32) && !defined(OHCI_TRAP_POSIX_A64) && !defined(__SWITCH__)
     /* No decoder for this host's instructions, so a trapped access could not
      * be answered. Leave the aperture as plain memory -- the title then sees
      * no controller, exactly as with RECOMP_USB unset -- and say so. */
@@ -1500,6 +1503,23 @@ static OhciController *hc_for(uint32_t va)
 int xbox_OhciOwnsAddress(uint32_t xbox_va)
 {
     return hc_for_with_base(xbox_va, NULL) != NULL;
+}
+
+/* Untrapped accesses, from the MMIO accessors (xbox_mmio_read/write). The
+ * caller has checked xbox_OhciOwnsAddress. */
+uint32_t xbox_OhciMmioRead(uint32_t xbox_va, unsigned size)
+{
+    uint32_t base = 0;
+    OhciController *hc = hc_for_with_base(xbox_va, &base);
+    return hc ? (uint32_t)ohci_read(hc, xbox_va - base, (int)size) : 0;
+}
+
+void xbox_OhciMmioWrite(uint32_t xbox_va, uint32_t val, unsigned size)
+{
+    uint32_t base = 0;
+    OhciController *hc = hc_for_with_base(xbox_va, &base);
+    if (hc)
+        ohci_write(hc, xbox_va - base, val, (int)size);
 }
 
 #if defined(OHCI_TRAP_POSIX_A64) || defined(OHCI_TRAP_WIN32)

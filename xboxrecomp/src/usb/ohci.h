@@ -54,6 +54,11 @@ int  xbox_OhciOwnsAddress(uint32_t xbox_va);
  * route to it) before it treats the fault as a crash. */
 int  xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va);
 
+/* An access from code lifted with --mmio-sections (no fault involved): the
+ * register value, or the write applied. size is 1, 2 or 4. */
+uint32_t xbox_OhciMmioRead(uint32_t xbox_va, unsigned size);
+void     xbox_OhciMmioWrite(uint32_t xbox_va, uint32_t val, unsigned size);
+
 /* Report counts at exit, so a run says whether the driver ever looked. */
 void xbox_OhciReport(void);
 

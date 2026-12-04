@@ -5,6 +5,10 @@
 #   tools/lift.sh main|driving [game_dir]
 #
 # PYTHON: an interpreter with capstone (default: .venv/bin/python).
+# MMIO_SECTIONS: XBE sections lifted device-aware (default below; empty = none).
+#   Their accesses at 0xFD000000+ call the runtime's device models instead of
+#   relying on a trapped page: the Switch has no SIGSEGV/SIGBUS to trap with.
+#   gen/ is shared by every host, so macOS runs the same code.
 # Stage outputs go to build-lift/<target>/, the C to gen/<target>/.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -16,6 +20,9 @@ case $T in
     *) echo "main or driving" >&2; exit 1 ;;
 esac
 PY=${PYTHON:-$REPO/.venv/bin/python}
+# The XDK libraries both images link: DirectSound (APU, AC'97), XPP (USB
+# OHCI), D3D/D3DX/XGRPH (NV2A, tiled aperture), XMV (movies, main only).
+MMIO=${MMIO_SECTIONS-DSOUND,XPP,D3D,D3DX,XGRPH,XMV}
 SEEDS=$REPO/config/seeds/$T.json
 MAN=$REPO/src/manual_$T.c
 W=$REPO/build-lift/$T
@@ -31,7 +38,7 @@ step lift
 rm -rf "$W/gen_new"
 "$PY" -m tools.recomp "$XBE" --all --split 250 --gen-dir "$W/gen_new" -o "$W/recomp" \
     --disasm-dir "$W/disasm" --func-id-dir "$W/func_id" --abi-dir "$W/abi" \
-    --exclude-manual "$MAN" > "$W/lift.log" 2>&1
+    --exclude-manual "$MAN" --mmio-sections "$MMIO" > "$W/lift.log" 2>&1
 # Only changed files into gen/, so a build recompiles just those.
 mkdir -p "$GEN"
 rsync -a --checksum --delete "$W/gen_new/" "$GEN/"

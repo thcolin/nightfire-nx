@@ -3584,7 +3584,8 @@ class BatchTranslator:
 
     def translate_batch_split(self, func_list, output_dir, chunk_size=1000,
                               header_name="recomp_funcs.h",
-                              prefix="recomp", verbose=False, manual=None):
+                              prefix="recomp", verbose=False, manual=None,
+                              mmio_sections=None):
         """
         Translate functions into multiple .c files + a shared header.
 
@@ -3601,11 +3602,18 @@ class BatchTranslator:
         is how a game replaces a recompiled XDK routine (a D3D8 entry point,
         say) with one that drives the host runtime instead of the hardware.
 
+        mmio_sections: XBE section names (e.g. {"DSOUND"}) whose functions
+        drive hardware registers. Their memory accesses are rewritten to the
+        MMIO_RD/MMIO_WR accessors (see mmio_rewrite.py), so a device model can
+        answer them on a host with no fault handling.
+
         Returns dict with stats and list of generated files.
         """
         import sys
+        from .mmio_rewrite import rewrite as mmio_rewrite
 
         os.makedirs(output_dir, exist_ok=True)
+        mmio_sections = set(mmio_sections or ())
 
         func_list = [item for item in func_list
                      if item[0] not in self.translator.owned_function_starts]
@@ -3638,6 +3646,9 @@ class BatchTranslator:
         codes = self._translate_all(work, verbose)
 
         for (addr, name, func_info), code in zip(work, codes):
+            if code and func_info.get("section") in mmio_sections:
+                code = mmio_rewrite(code)
+                stats["mmio_functions"] = stats.get("mmio_functions", 0) + 1
             if code:
                 translations.append((addr, name, code))
                 stats["translated"] += 1

@@ -657,7 +657,7 @@ static LONG CALLBACK ac97_write_veh(PEXCEPTION_POINTERS ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-#if !defined(_WIN32) && defined(__aarch64__)
+#if !defined(_WIN32) && defined(__aarch64__) && !defined(__SWITCH__)
 #include "../platform/mmio_decode_a64.h"
 #include <sys/mman.h>
 static size_t g_ac97_hsize;    /* host page: 16 KB on arm64 Darwin */
@@ -725,6 +725,16 @@ static void ac97_arm_write_trap(void)
 
     if (!g_mcpx_memory || g_ac97_page)
         return;
+#if defined(__SWITCH__)
+    /* No fault to trap on Horizon: DirectSound, lifted with --mmio-sections
+     * DSOUND, writes the page through xbox_mmio_write, which applies the
+     * reset there. */
+    (void)old;
+    g_ac97_page = (char *)g_mcpx_memory + AC97_NABM_OFFSET;
+    fprintf(stderr, "  AC97: bus-master writes answered through the MMIO"
+                    " accessors (channel reset completes on write)\n");
+    return;
+#endif
 #if !defined(_WIN32) && !defined(__aarch64__)
     /* No POSIX decoder for this host's stores: a trapped write would be a
      * fault nothing services. Leave the page writable. */
@@ -734,7 +744,7 @@ static void ac97_arm_write_trap(void)
     return;
 #endif
     g_ac97_page = (char *)g_mcpx_memory + AC97_NABM_OFFSET;
-#if !defined(_WIN32) && defined(__aarch64__)
+#if !defined(_WIN32) && defined(__aarch64__) && !defined(__SWITCH__)
     (void)old;
     g_ac97_hsize = (size_t)sysconf(_SC_PAGESIZE);
     if (g_ac97_hsize < AC97_TRAP_BYTES)
@@ -837,7 +847,7 @@ int xbox_VehMmioFault(void *exception_pointers)
     return 0;
 }
 #else
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(__SWITCH__)
 extern bool apu_hook_handle_mmio_posix(void *ucv, uintptr_t fault_addr,
                                        uint32_t fault_xbox_va, int is_write);
 #endif
@@ -849,7 +859,7 @@ extern bool apu_hook_handle_mmio_posix(void *ucv, uintptr_t fault_addr,
  * 0. */
 int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
 {
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(__SWITCH__)
     uint32_t va;
 
     if (!mmio_fault_va(fault, &va))
@@ -868,6 +878,53 @@ int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
     return 0;
 }
 #endif
+
+/* ── Device-aware accesses (MMIO_RD/MMIO_WR in recomp_types.h) ──────────
+ *
+ * Functions lifted with tools.recomp --mmio-sections send every access at or
+ * above 0xFD000000 here instead of touching memory: the same three models
+ * the fault handlers above route to, called directly. Anything else in the
+ * apertures is the plain memory they are backed with, exactly what an
+ * unrewritten access would have seen. No fault handling is involved, so this
+ * is the only way the Switch reaches the models; elsewhere it saves the
+ * rewritten functions their traps. */
+uint32_t xbox_mmio_read(uint32_t va, unsigned size)
+{
+    volatile uint8_t *p;
+
+    if (va >= MMIO_APU_BASE && va < MMIO_APU_END && g_apu_state)
+        return (uint32_t)mcpx_apu_mmio_read(g_apu_state, va - MMIO_APU_BASE, size);
+    if (xbox_OhciOwnsAddress(va))
+        return xbox_OhciMmioRead(va, size);
+    p = (volatile uint8_t *)((uintptr_t)va + g_memory_offset);
+    return size == 1 ? *p : size == 2 ? *(volatile uint16_t *)p
+                                      : *(volatile uint32_t *)p;
+}
+
+void xbox_mmio_write(uint32_t va, uint32_t val, unsigned size)
+{
+    volatile uint8_t *p;
+
+    if (va >= MMIO_APU_BASE && va < MMIO_APU_END && g_apu_state) {
+        mcpx_apu_mmio_write(g_apu_state, va - MMIO_APU_BASE, val, size);
+        return;
+    }
+    if (xbox_OhciOwnsAddress(va)) {
+        xbox_OhciMmioWrite(va, val, size);
+        return;
+    }
+    p = (volatile uint8_t *)((uintptr_t)va + g_memory_offset);
+    if (size == 1)
+        *p = (uint8_t)val;
+    else if (size == 2)
+        *(volatile uint16_t *)p = (uint16_t)val;
+    else
+        *(volatile uint32_t *)p = val;
+    /* The AC'97 bus-master page: a channel reset completes on write. Where
+     * the page is trapped the store above already did this. */
+    if (g_ac97_page && (uintptr_t)p - (uintptr_t)g_ac97_page < AC97_TRAP_BYTES)
+        ac97_clear_reset_bits();
+}
 
 /*
  * Command words the DSP stub completes instantly. A bring-up probe, not a
