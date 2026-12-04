@@ -912,9 +912,10 @@ void __wrap_abort(void)
 void __libnx_exception_handler(ThreadExceptionDump *ctx)
 {
     char line[200];
-    snprintf(line, sizeof line, "[CRASH] exception %u at PC=0x%lx far=0x%lx lr=0x%lx\n",
+    snprintf(line, sizeof line, "[CRASH] exception %u at PC=0x%lx far=0x%lx lr=0x%lx"
+             " (nf_platform_init at %p)\n",
              ctx->error_desc, (unsigned long)ctx->pc.x, (unsigned long)ctx->far.x,
-             (unsigned long)ctx->lr.x);
+             (unsigned long)ctx->lr.x, (void *)nf_platform_init);
     log_last_words(line);
     fprintf(stderr, "[CRASH] exception %u at PC=0x%lx far=0x%lx (guest VA 0x%08X)\n",
             ctx->error_desc, (unsigned long)ctx->pc.x, (unsigned long)ctx->far.x,
@@ -926,7 +927,8 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
             g_eax, g_ecx, g_edx, g_esp);
     fprintf(stderr, "  Xbox regs: ebx=0x%08X esi=0x%08X edi=0x%08X\n", g_ebx, g_esi, g_edi);
     log_flush(0);
-    svcExitProcess();
+    /* Back to the kernel as unhandled: Atmosphere then writes its crash
+     * report (every thread, the module map) to /atmosphere/crash_reports. */
 }
 
 /* ── The two calls main.c makes ────────────────────────────────── */

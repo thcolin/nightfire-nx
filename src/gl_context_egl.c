@@ -16,6 +16,8 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <switch.h>
 
 #include "nightfire.h"
 
@@ -69,7 +71,13 @@ int nf_gl_init(void)
         s_ctx = eglCreateContext(s_dpy, cfg, EGL_NO_CONTEXT, ctx_attr);
         if (s_ctx == EGL_NO_CONTEXT)
             return egl_fail("eglCreateContext (GL 4.1 core)");
-        if (!eglMakeCurrent(s_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s_ctx)) {
+        /* NF_GL_WINDOW=1 (diagnostic, with RECOMP_FB_WINDOW=0): the default
+         * NWindow as this context's surface, the way the other ports draw. */
+        if (getenv("NF_GL_WINDOW") && *getenv("NF_GL_WINDOW") == '1') {
+            s_surf = eglCreateWindowSurface(s_dpy, cfg, (EGLNativeWindowType)nwindowGetDefault(), NULL);
+            if (s_surf == EGL_NO_SURFACE)
+                return egl_fail("eglCreateWindowSurface");
+        } else if (!eglMakeCurrent(s_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s_ctx)) {
             static const EGLint pb_attr[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
             s_surf = eglCreatePbufferSurface(s_dpy, cfg, pb_attr);
             if (s_surf == EGL_NO_SURFACE)
