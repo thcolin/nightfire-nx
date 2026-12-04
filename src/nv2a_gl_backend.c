@@ -184,7 +184,12 @@ extern ptrdiff_t g_xbox_mem_offset;
     X(glProgramBinary, PFNGLPROGRAMBINARYPROC) \
     X(glGetProgramBinary, PFNGLGETPROGRAMBINARYPROC) \
     X(glDrawArrays, PFNGLDRAWARRAYSPROC) \
-    X(glDrawElements, PFNGLDRAWELEMENTSPROC)
+    X(glDrawElements, PFNGLDRAWELEMENTSPROC) \
+    X(glGenQueries, PFNGLGENQUERIESPROC) \
+    X(glBeginQuery, PFNGLBEGINQUERYPROC) \
+    X(glEndQuery, PFNGLENDQUERYPROC) \
+    X(glGetQueryObjectiv, PFNGLGETQUERYOBJECTIVPROC) \
+    X(glGetQueryObjectui64v, PFNGLGETQUERYOBJECTUI64VPROC)
 
 static void glog(const char *fmt, ...);
 
@@ -244,6 +249,98 @@ static void gl_check(const char *where)
     while ((e = glGetError()) != GL_NO_ERROR)
         if (shown++ < 50)
             glog("[GPUBE] GL error %04X at %s\n", e, where);
+}
+
+/* RECOMP_GPUBE_TIMING=1: once a second, where the frames of that second
+ * went (tm_report). Counted always, cheap; logged only when asked. */
+typedef struct {
+    uint32_t frames, draws, clears, switches, syncs, forced, snapshots, dropped;
+    uint32_t reads, uploads, decodes;
+    uint64_t read_bytes;
+    double   read_ms, upload_ms, decode_ms, present_ms, swap_ms, in_ms, gpu_ms;
+    uint32_t gpu_frames;
+} Timing;
+static Timing s_tm;
+static double s_tm_t0;
+
+static double texstat_now_ms(void);
+
+static int timing_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_GPUBE_TIMING");
+        on = e && e[0] && e[0] != '0';
+    }
+    return on;
+}
+
+/* GPU time of each frame, from flip to flip: a GL_TIME_ELAPSED query per
+ * frame, read back a few frames later so that reading never waits. */
+#define TM_Q 8
+static GLuint s_tm_q[TM_Q];
+static uint32_t s_tm_qn, s_tm_qdone;
+static int s_tm_qopen;
+
+static void tm_gpu_frame(void)
+{
+    if (!timing_on())
+        return;
+    if (!s_tm_q[0])
+        glGenQueries(TM_Q, s_tm_q);
+    if (s_tm_qopen) {
+        glEndQuery(GL_TIME_ELAPSED);
+        s_tm_qopen = 0;
+        s_tm_qn++;
+    }
+    while (s_tm_qdone < s_tm_qn) {
+        GLint ready = 0;
+        GLuint64 ns = 0;
+        GLuint q = s_tm_q[s_tm_qdone % TM_Q];
+        if (s_tm_qn - s_tm_qdone < TM_Q) {
+            glGetQueryObjectiv(q, GL_QUERY_RESULT_AVAILABLE, &ready);
+            if (!ready)
+                break;
+        }
+        glGetQueryObjectui64v(q, GL_QUERY_RESULT, &ns);   /* waits only when all are busy */
+        s_tm.gpu_ms += (double)ns / 1e6;
+        s_tm.gpu_frames++;
+        s_tm_qdone++;
+    }
+    glBeginQuery(GL_TIME_ELAPSED, s_tm_q[s_tm_qn % TM_Q]);
+    s_tm_qopen = 1;
+}
+
+static void tm_report(void)
+{
+    double now = texstat_now_ms(), wall;
+    Timing *t = &s_tm;
+    uint32_t f;
+
+    if (!timing_on())
+        return;
+    if (!s_tm_t0)
+        s_tm_t0 = now;
+    if (now - s_tm_t0 < 1000.0)
+        return;
+    wall = now - s_tm_t0;
+    f = t->frames ? t->frames : 1;
+    glog("[GPUBE-TIME] %u frames in %.0f ms (%.1f ms/frame): back end %.1f ms/frame, of which "
+         "waiting on GL %.1f (readback %.1f, swap %.1f); GPU %.1f ms/frame | per frame: "
+         "%.1f draws, %.1f clears, %.1f surface switches, %.1f syncs; readbacks %.1f "
+         "(%.0f KB, %.1f ms; %.1f at once for a texture, %.1f dropped for a CPU write), "
+         "target copies %.1f, uploads %.1f (%.1f ms), texture decodes %.1f (%.1f ms), "
+         "present %.1f ms\n",
+         t->frames, wall, wall / f, t->in_ms / f, (t->read_ms + t->swap_ms) / f,
+         t->read_ms / f, t->swap_ms / f, t->gpu_frames ? t->gpu_ms / t->gpu_frames : 0.0,
+         (double)t->draws / f, (double)t->clears / f, (double)t->switches / f,
+         (double)t->syncs / f, (double)t->reads / f, (double)t->read_bytes / 1024.0 / f,
+         t->read_ms / f, (double)t->forced / f, (double)t->dropped / f,
+         (double)t->snapshots / f,
+         (double)t->uploads / f, t->upload_ms / f, (double)t->decodes / f,
+         t->decode_ms / f, t->present_ms / f);
+    memset(t, 0, sizeof *t);
+    s_tm_t0 = now;
 }
 
 /* RECOMP_GPUBE_SAFE=<comma list>|all: leave out what a GL driver may lack or
@@ -1079,9 +1176,14 @@ typedef struct {
     uint32_t frame;             /* s_frame it was last made current in */
     int drawn;                  /* drawn into since the last flip (shadow) */
     int fresh;                  /* created, not read in from guest memory yet */
+    uint64_t mem_hash;          /* guest memory when last in step (resident_on) */
+    int mem_known;
     int swz;                    /* guest memory holds it swizzled (rt_swz_copy) */
     uint32_t last_use;
     GLuint relay;               /* rt_relayout_gpu's target, same size and format */
+    GLuint snap;                /* rt_snapshot's copy, same size and format */
+    uint32_t gen;               /* bumped at every change of its pixels */
+    uint32_t snap_gen, snap_mode;   /* what snap holds */
     uint8_t *rb;                /* RECOMP_GPUBE_SAFE=pbo: read back here at once */
 } Rt;
 
@@ -1189,6 +1291,7 @@ static void swz_permute(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h
  * them -- read as the old layout, written as the new. Only when a row is
  * w * bpp bytes in both, so the two cover the same bytes. */
 static void rt_complete(Rt *r);
+static int resident_on(void);
 
 /* The same reordering on the GPU, swz_permute as a pixel shader: target pixel
  * (x, y) of the new layout reads the old image at the pixel that holds the
@@ -1224,7 +1327,8 @@ static const char s_relayout_fs[] =
     "void main() {\n"
     "    uint x = uint(gl_FragCoord.x), y = uint(gl_FragCoord.y);\n"
     "    uvec2 s;\n"
-    "    if (rswz != 0u) { uint e = pdep(x, rp.z) | pdep(y, rp.w); s = uvec2(e % rp.x, e / rp.x); }\n"
+    "    if (rswz == 2u) s = uvec2(x, y);   /* a plain copy (rt_snapshot) */\n"
+    "    else if (rswz != 0u) { uint e = pdep(x, rp.z) | pdep(y, rp.w); s = uvec2(e % rp.x, e / rp.x); }\n"
     "    else            { uint e = y * rp.x + x; s = uvec2(pext(e, rp.z), pext(e, rp.w)); }\n"
     "    o_c = texelFetch(rsrc, ivec2(s), 0);\n"
     "}\n";
@@ -1303,6 +1407,7 @@ static int rt_relayout_gpu(Rt *r, int swz)
         r->tex = r->relay;
         r->relay = t;
     }
+    r->gen++;
 
     /* Every draw sets its own program and states; the target and viewport
      * are bind's, which may be under way, so they are put back. */
@@ -1311,6 +1416,52 @@ static int rt_relayout_gpu(Rt *r, int swz)
         glViewport(0, 0, (GLsizei)s_cur_rt->w, (GLsizei)s_cur_rt->h);
     r->swz = swz;
     return 1;
+}
+
+/* A copy of a surface made on the GPU with the relayout pass, for a texture
+ * that reads it but cannot sample the surface itself; reading it through
+ * guest memory meant a readback and a wait mid-frame. mode 2: as it is, for
+ * a draw that samples the surface it draws into (GL cannot sample an
+ * attached texture; Nightfire's motion blur in the driving missions reads
+ * its own 1280x480 back buffer). mode 1: a linear surface as a swizzled
+ * texture reads it, mode 0 a swizzled one as a linear texture (Nightfire
+ * samples a 512x512 R5G6B5 surface it drew linear as swizzled). 0 if the
+ * pass is off. */
+static GLuint rt_snapshot(Rt *r, uint32_t mode)
+{
+    uint32_t mx = 0, my = 0;
+
+    if (!relayout_gpu_ready())
+        return 0;
+    if (!r->snap)
+        r->snap = rt_new_tex(r->w, r->h, r->bpp);
+    else if (r->snap_gen == r->gen && r->snap_mode == mode)
+        return r->snap;         /* nothing drawn into it since */
+    if (mode != 2)
+        xbox_swizzle_masks(r->w, r->h, &mx, &my);
+    glUseProgram(s_relay_prog);
+    glUniform4ui(s_relay_rp, r->w, r->h, mx, my);
+    glUniform1ui(s_relay_swz, mode);
+    fbo_attach(r->snap, 0);
+    glViewport(0, 0, (GLsizei)r->w, (GLsizei)r->h);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    clip_dist(0);
+    /* The arrays a draw already set stay: this pass reads none of them. */
+    tex_bind(0, GL_TEXTURE_2D, r->tex);
+    samp_bind(0, 0);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    fbo_attach(s_cur_rt ? s_cur_rt->tex : 0, s_cur_ds ? s_cur_ds->rb : 0);
+    if (s_cur_rt)
+        glViewport(0, 0, (GLsizei)s_cur_rt->w, (GLsizei)s_cur_rt->h);
+    s_tm.snapshots++;
+    r->snap_gen = r->gen;
+    r->snap_mode = mode;
+    return r->snap;
 }
 
 /* The surface's pixels, row-major, read back from the GPU (blocking). */
@@ -1385,10 +1536,233 @@ static void rt_relayout(Rt *r, int swz)
          * old linear -> memory is cur -> new swizzled reads unswz(cur). */
         swz_permute(cur, nxt, r->w, r->h, r->bpp, !swz);
         rt_upload_lin(r, nxt, r->w);
+        r->gen++;
     }
     free(cur);
     free(nxt);
 }
+
+/* RECOMP_GPUBE_RESIDENT=1 (the default on the Switch, 0 elsewhere): surfaces
+ * stay on the GPU. Without it, every surface the title leaves is read back
+ * to guest memory, the flip waits for all of them, and every surface is read
+ * in from guest memory again the first time it is drawn in the next frame:
+ * in Nightfire's Paris mission ten readbacks (7.4 MB) and nine uploads a
+ * frame, and the flip waiting on the GPU each time. Resident:
+ *   - leaving a surface reads nothing back;
+ *   - the flip only queues each changed surface's readback and writes the
+ *     previous flip's to guest memory, which the GPU has finished by then:
+ *     guest memory runs one frame behind, and nothing waits;
+ *   - a texture over a surface's memory samples the surface on the GPU:
+ *     itself, a copy when it is the target being drawn, or a copy in the
+ *     other layout (rt_snapshot); any other view reads it back at once;
+ *   - a semaphore release (be_sync) reads nothing back;
+ *   - a surface is read in from guest memory only when the CPU changed that
+ *     memory since it was last in step with the surface (mem_hash, the
+ *     sampled hash the texture cache uses), and a readback due to land over
+ *     such a change is dropped instead.
+ * What reads rendered pixels from guest memory in Nightfire, from
+ * RECOMP_GPUBE_WATCH=1 over the title, the attract demo and the first Paris
+ * mission: no code of the title's. Texture views of surfaces (the back
+ * buffer resolved to the front buffer, its motion blur, a 512x512 R5G6B5
+ * surface read swizzled) are all served on the GPU now; the window and the
+ * BMP dump read the front buffer; one CPU clear (__bzero) of a front buffer
+ * at start, and the executor's vertex fetch reading the memory of a 128x128
+ * reflection map (vertex data the title keeps there, or the reflection map
+ * read as vertices: guest memory is then a frame behind). */
+static int resident_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_GPUBE_RESIDENT"), *w = getenv("RECOMP_GPUBE_WATCH");
+#ifdef __SWITCH__
+        on = !(e && e[0] == '0');
+#else
+        on = e && e[0] == '1';
+#endif
+        if (w && w[0] == '1')
+            on = 1;
+        if (nv2a_backend_shadow())
+            on = 0;
+        if (on)
+            glog("[GPUBE] surfaces resident on the GPU, guest memory a frame behind\n");
+    }
+    return on;
+}
+
+static uint64_t hash_bytes(uint64_t h, uint32_t va, uint32_t bytes);
+
+static void watch_guard(Rt *r, int on);
+static int watch_is(const Rt *r);
+
+static uint64_t rt_mem_hash(Rt *r)
+{
+    int was = watch_is(r);
+    uint64_t h;
+    watch_guard(r, 0);
+    h = hash_bytes(1469598103934665603ull, r->va, rt_bytes(r));
+    if (was)
+        watch_guard(r, 1);
+    return h;
+}
+
+/* RECOMP_GPUBE_WATCH=1 (POSIX hosts, a diagnostic; implies resident): every
+ * surface's guest memory is kept unreadable and unwritable (mprotect, whole
+ * pages inside it, in the contiguous window at 0x80000000, where D3D keeps
+ * surfaces; the low addresses are the title's own memory, not an alias, and
+ * the tiled aperture is left alone) except while this file reads or writes
+ * it itself.
+ * Anything else that touches it -- the title's code, a CPU blit in the
+ * executor -- faults; the fault is logged with the code address and its
+ * symbol (a lifted function is sub_<guest address>), the surface is opened
+ * again, and the access goes on, reading memory up to a frame behind. The
+ * surfaces are closed again at the next flip. This finds which guest paths
+ * read rendered pixels. */
+#if !defined(__SWITCH__) && !defined(_WIN32)
+#include <signal.h>
+#include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define WATCH_VIEWS 1
+static struct { uintptr_t lo, hi; } s_wr[MAX_RT][WATCH_VIEWS];
+static volatile int s_wr_on[MAX_RT];
+static struct sigaction s_wold_segv, s_wold_bus;
+static volatile int s_wlogged;
+
+static int watch_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_GPUBE_WATCH");
+        on = e && e[0] == '1' && !nv2a_backend_shadow();
+    }
+    return on;
+}
+
+static void watch_prot(int i, int prot)
+{
+    int v;
+    for (v = 0; v < WATCH_VIEWS; v++)
+        if (s_wr[i][v].hi > s_wr[i][v].lo)
+            mprotect((void *)s_wr[i][v].lo, s_wr[i][v].hi - s_wr[i][v].lo, prot);
+}
+
+static void watch_fault(int sig, siginfo_t *si, void *ctx)
+{
+    uintptr_t a = (uintptr_t)si->si_addr, pc = 0;
+    int i, v;
+    struct sigaction *old = sig == SIGBUS ? &s_wold_bus : &s_wold_segv;
+
+    /* Ranges stay set until the surface is freed: a second thread faulting
+     * on a surface the first has just opened again only retries. */
+    for (i = 0; i < MAX_RT; i++) {
+        for (v = 0; v < WATCH_VIEWS; v++)
+            if (a >= s_wr[i][v].lo && a < s_wr[i][v].hi)
+                break;
+        if (v < WATCH_VIEWS)
+            break;
+    }
+    if (i == MAX_RT) {                  /* not ours */
+        if (old->sa_flags & SA_SIGINFO)
+            old->sa_sigaction(sig, si, ctx);
+        else if (old->sa_handler != SIG_IGN && old->sa_handler != SIG_DFL)
+            old->sa_handler(sig);
+        else {
+            signal(sig, SIG_DFL);
+            raise(sig);
+        }
+        return;
+    }
+#if defined(__APPLE__) && defined(__aarch64__)
+    pc = (uintptr_t)((ucontext_t *)ctx)->uc_mcontext->__ss.__pc;
+#elif defined(__APPLE__) && defined(__x86_64__)
+    pc = (uintptr_t)((ucontext_t *)ctx)->uc_mcontext->__ss.__rip;
+#elif defined(__linux__) && defined(__aarch64__)
+    pc = (uintptr_t)((ucontext_t *)ctx)->uc_mcontext.pc;
+#endif
+    if (!s_wr_on[i])
+        return;                         /* opened by another thread meanwhile */
+    s_wr_on[i] = 0;
+    watch_prot(i, PROT_READ | PROT_WRITE);
+    if (s_wlogged < 200) {
+        Dl_info di;
+        char line[256];
+        int n;
+        memset(&di, 0, sizeof di);
+        dladdr((void *)pc, &di);
+        n = snprintf(line, sizeof line, "[GPUBE-WATCH] surface %08X (%ux%u%s) touched at guest "
+                     "%08X+%X by %s+0x%lX (frame %u)\n", s_rt[i].va, s_rt[i].w, s_rt[i].h,
+                     s_rt[i].swz ? " swizzled" : "", s_rt[i].va,
+                     (unsigned)(a - s_wr[i][v].lo), di.dli_sname ? di.dli_sname : "?",
+                     (unsigned long)(pc - (uintptr_t)di.dli_saddr), s_frame);
+        if (n > 0)
+            write(2, line, (size_t)(n < (int)sizeof line ? n : (int)sizeof line - 1));
+        s_wlogged++;
+    }
+}
+
+static int watch_is(const Rt *r)
+{
+    return s_wr_on[r - s_rt];
+}
+
+static void watch_guard(Rt *r, int on)
+{
+    static int installed;
+    int i = (int)(r - s_rt);
+    uint32_t phys, bytes;
+    uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    static const uint32_t base[WATCH_VIEWS] = { 0x80000000u };
+    int v;
+
+    if (!watch_on() || !r->tex)
+        return;
+    if (!installed) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = watch_fault;
+        sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+        sigaction(SIGSEGV, &sa, &s_wold_segv);
+        sigaction(SIGBUS, &sa, &s_wold_bus);
+        installed = 1;
+        glog("[GPUBE] watching surface memory for other readers and writers\n");
+    }
+    if (on <= 0) {
+        if (s_wr_on[i]) {
+            s_wr_on[i] = 0;
+            watch_prot(i, PROT_READ | PROT_WRITE);
+        }
+        if (on < 0)                     /* freed: the ranges go too */
+            memset(s_wr[i], 0, sizeof s_wr[i]);
+        return;
+    }
+    if (s_wr_on[i])
+        return;
+    phys = r->va & 0x03FFFFFFu;
+    bytes = rt_bytes(r);
+    for (v = 0; v < WATCH_VIEWS; v++) {
+        uintptr_t lo = (uintptr_t)GUEST(base[v] + phys), hi = lo + bytes;
+        lo = (lo + page - 1) & ~(page - 1);
+        hi &= ~(page - 1);
+        s_wr[i][v].lo = lo;
+        s_wr[i][v].hi = hi > lo ? hi : lo;
+    }
+    s_wr_on[i] = 1;
+    watch_prot(i, PROT_NONE);
+}
+#else
+static int watch_is(const Rt *r)
+{
+    (void)r;
+    return 0;
+}
+
+static void watch_guard(Rt *r, int on)
+{
+    (void)r;
+    (void)on;
+}
+#endif
 
 /* Writing a surface back to guest memory is two steps: a copy into its pixel
  * buffer, which the GPU makes in its own time, and reading that copy out,
@@ -1412,9 +1786,13 @@ static void rt_queue(Rt *r)
         return;
     }
     if (safe(SAFE_PBO)) {
+        double t0 = texstat_now_ms();
         if (!r->rb && !(r->rb = (uint8_t *)malloc(bytes)))
             return;
         rt_read(r, r->rb);
+        s_tm.reads++;
+        s_tm.read_bytes += bytes;
+        s_tm.read_ms += texstat_now_ms() - t0;
         r->dirty = 0;
         r->pending = 1;
         return;
@@ -1429,11 +1807,13 @@ static void rt_queue(Rt *r)
     rt_read_fbo(r->tex);
     glReadPixels(0, 0, (GLsizei)r->w, (GLsizei)r->h, rt_fmt(r->bpp), rt_type(r->bpp), NULL);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    s_tm.reads++;
+    s_tm.read_bytes += bytes;
     r->dirty = 0;
     r->pending = 1;
 }
 
-static void rt_complete(Rt *r)
+static void rt_complete_ex(Rt *r, int force)
 {
     const uint8_t *p;
     uint32_t y, row = r->w * r->bpp;
@@ -1441,12 +1821,22 @@ static void rt_complete(Rt *r)
     if (!r->pending)
         return;
     r->pending = 0;
+    watch_guard(r, 0);
+    /* Resident: the CPU wrote the memory after it was last in step with the
+     * surface; that write wins over a readback queued a frame ago. */
+    if (!force && resident_on() && r->mem_known && rt_mem_hash(r) != r->mem_hash) {
+        r->mem_known = 0;
+        s_tm.dropped++;
+        return;
+    }
     if (r->rb && !r->pbo) {
         p = r->rb;
     } else {
+        double t0 = texstat_now_ms();
         glBindBuffer(GL_PIXEL_PACK_BUFFER, r->pbo);
         p = (const uint8_t *)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, row * r->h,
                                               GL_MAP_READ_BIT);
+        s_tm.read_ms += texstat_now_ms() - t0;
         if (!p) {
             glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
             return;
@@ -1462,12 +1852,23 @@ static void rt_complete(Rt *r)
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     }
     tex_invalidate_range(r->va, rt_bytes(r));
+    if (resident_on()) {
+        r->mem_hash = rt_mem_hash(r);
+        r->mem_known = 1;
+    }
+    watch_guard(r, 1);
 }
 
+static void rt_complete(Rt *r)
+{
+    rt_complete_ex(r, 0);
+}
+
+/* What the surface holds now, in guest memory, whatever the CPU did. */
 static void rt_download(Rt *r)
 {
     rt_queue(r);
-    rt_complete(r);
+    rt_complete_ex(r, 1);
 }
 
 /* Every queued copy, out to guest memory. */
@@ -1481,6 +1882,8 @@ static void rt_complete_all(void)
 
 static void rt_upload(Rt *r)
 {
+    s_tm.uploads++;
+    r->gen++;
     if (r->swz) {
         uint8_t *lin = (uint8_t *)malloc((size_t)r->w * r->h * r->bpp);
         if (!lin)
@@ -1495,8 +1898,10 @@ static void rt_upload(Rt *r)
 
 static void rt_free(Rt *r)
 {
+    watch_guard(r, -1);
     if (r->tex) { tex_forget(r->tex); glDeleteTextures(1, &r->tex); }
     if (r->relay) { tex_forget(r->relay); glDeleteTextures(1, &r->relay); }
+    if (r->snap) { tex_forget(r->snap); glDeleteTextures(1, &r->snap); }
     if (r->pbo) glDeleteBuffers(1, &r->pbo);
     free(r->rb);
     s_att_tex = ~0u;
@@ -1603,14 +2008,26 @@ static int bind(const Nv2aSurface *s, const Nv2aRenderState *rs)
     if (rs && rs->zeta_va)
         d = ds_get(rs->zeta_va, r->w, r->h);
     if (r != s_cur_rt) {
-        if (s_cur_rt)
+        if (s_cur_rt && !resident_on())
             rt_queue(s_cur_rt);
         /* Shadow mode keeps the surface's own drawing from frame to frame
          * instead of reading the rasteriser's back in, so the comparison sees
          * this back end's frame and nothing of the other one. */
+        s_tm.switches++;
         if (nv2a_backend_shadow() ? r->fresh : r->frame != s_frame) {
+            double t0;
             rt_complete(r);     /* memory first, should a copy be queued */
-            rt_upload(r);
+            if (!resident_on() || !r->mem_known || rt_mem_hash(r) != r->mem_hash) {
+                t0 = texstat_now_ms();
+                watch_guard(r, 0);
+                rt_upload(r);
+                if (resident_on()) {
+                    r->mem_hash = rt_mem_hash(r);
+                    r->mem_known = 1;
+                }
+                watch_guard(r, 1);
+                s_tm.upload_ms += texstat_now_ms() - t0;
+            }
         }
         r->fresh = 0;
         r->frame = s_frame;
@@ -2051,18 +2468,44 @@ static int tex_range_ok(const Nv2aTexture *t)
  * and size, in A8R8G8B8, whose decode (fast_decode) copies texels unchanged
  * into the same B8G8R8A8 a surface is drawn in. Not the current target (GL
  * cannot sample what it draws into either), and only a surface made current
- * this frame, which therefore holds memory's contents plus its own drawing.
+ * this frame, which therefore holds memory's contents plus its own drawing
+ * (or, resident, one whose memory the CPU has not written since).
  * Any other view of a surface's memory -- Nightfire samples a linear 16-bit
  * one as a swizzled texture -- reads guest memory, as before. */
-static int rt_samples_as(const Rt *r, const Nv2aTexture *t)
+static uint64_t rt_mem_hash(Rt *r);
+
+static int rt_samples_as(Rt *r, const Nv2aTexture *t)
 {
-    if (r == s_cur_rt || r->frame != s_frame || nv2a_backend_shadow())
+    if (nv2a_backend_shadow())
+        return 0;
+    /* Resident, the surface holds the newest pixels whenever the CPU has
+     * not written its memory since the two were last in step. */
+    if (r->frame != s_frame
+            && !(resident_on() && r->mem_known && rt_mem_hash(r) == r->mem_hash))
         return 0;
     if (t->cube || t->offset != r->va || t->width != r->w || t->height != r->h
             || r->bpp != 4)
         return 0;
     return (t->color == 0x06 && r->swz)                         /* swizzled */
         || (t->color == 0x12 && !r->swz && t->pitch == r->pitch); /* linear */
+}
+
+/* Whether texture t reads surface r's bytes in the other layout, in the same
+ * format: A8R8G8B8 (0x06 swizzled, 0x12 linear) over a 32-bit surface,
+ * R5G6B5 (0x05, 0x11) over a 16-bit one, same size, one level. The
+ * relayout pass then makes the texture (rt_snapshot). */
+static int rt_reads_relaid(Rt *r, const Nv2aTexture *t)
+{
+    int tswz = d3d8_format_is_swizzled(t->color);
+    if (t->cube || t->offset != r->va || t->width != r->w || t->height != r->h
+            || tswz == r->swz || tex_levels(t) > 1)
+        return 0;
+    if (!tswz && t->pitch != r->w * r->bpp)
+        return 0;
+    if (!(r->bpp == 4 && (t->color == 0x06 || t->color == 0x12))
+            && !(r->bpp == 2 && (t->color == 0x05 || t->color == 0x11)))
+        return 0;
+    return r->frame == s_frame || (r->mem_known && rt_mem_hash(r) == r->mem_hash);
 }
 
 /* A texture over a surface's memory: the surface itself when that reads the
@@ -2077,9 +2520,34 @@ static GLuint tex_from_surface(const Nv2aTexture *t)
         Rt *r = &s_rt[i];
         if (!r->tex || r->va >= hi || r->va + rt_bytes(r) <= lo)
             continue;
-        if (rt_samples_as(r, t))
+        if (rt_samples_as(r, t) && r != s_cur_rt)
             return r->tex;
-        rt_complete(r);
+        if (resident_on()) {
+            GLuint v = 0;
+            if (rt_samples_as(r, t))
+                v = rt_snapshot(r, 2);
+            else if (rt_reads_relaid(r, t))
+                v = rt_snapshot(r, r->swz ? 0 : 1);
+            if (v)
+                return v;
+        }
+        if (resident_on()) {
+            if (r->dirty || r->pending) {
+                static int shown;
+                s_tm.forced++;
+                if (timing_on() && shown++ < 40)
+                    glog("[GPUBE-TIME] readback at once: surface %08X %ux%u %ubpp%s for texture "
+                         "%08X %ux%u fmt %02X pitch %u (frame %u, current %d, in step %d)\n",
+                         r->va, r->w, r->h, r->bpp * 8,
+                         r->swz ? " swizzled" : "", t->offset, t->width, t->height, t->color,
+                         t->pitch, s_frame, r == s_cur_rt,
+                         r->mem_known ? rt_mem_hash(r) == r->mem_hash : -1);
+            }
+            rt_download(r);
+            watch_guard(r, 0);  /* the texture decoder reads it next */
+        } else {
+            rt_complete(r);
+        }
     }
     return 0;
 }
@@ -2174,7 +2642,9 @@ static GLuint tex_get(const Nv2aTexture *t)
         e->palette = t->palette; e->cube = cube; e->levels = levels;
     }
     tex_bind(UNIT_SCRATCH, target, e->tex);
+    s_tm.decodes++;
     {
+        double td = texstat_now_ms();
         /* Each face, then each level after the one before it. */
         uint32_t f, l;
         for (f = 0; f < (cube ? 6u : 1u); f++) {
@@ -2192,6 +2662,7 @@ static GLuint tex_get(const Nv2aTexture *t)
                 lv.offset += level_bytes(t->color, lv.width, lv.height);
             }
         }
+        s_tm.decode_ms += texstat_now_ms() - td;
     }
     e->hash = h;
     e->checked_frame = s_frame;
@@ -2391,6 +2862,7 @@ static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
                 SURF_SWZ(s) ? "swizzled" : "linear", flags, argb, zstencil, rs->zeta_va);
     if (!device_up() || !bind(s, rs))
         return;
+    s_tm.clears++;
     /* A clear ignores the scissor and the write masks, as D3D11's does. */
     glDisable(GL_SCISSOR_TEST);
     if (flags & 0xF0) {
@@ -2399,6 +2871,7 @@ static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glClearBufferfv(GL_COLOR, 0, c);
         s_cur_rt->dirty = s_cur_rt->drawn = 1;
+        s_cur_rt->gen++;
     }
     if ((flags & 0x3) && s_cur_ds) {
         float depth;
@@ -2665,6 +3138,7 @@ static void draw_full(const Nv2aBatch *b)
     set_output_state(rs);
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)b->count);
     s_cur_rt->dirty = s_cur_rt->drawn = 1;
+        s_cur_rt->gen++;
     gl_check("draw_full");
 }
 
@@ -3093,6 +3567,7 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
     glDrawElements(GL_TRIANGLES, (GLsizei)pb->index_count, GL_UNSIGNED_INT,
                    (const void *)(uintptr_t)ioff);
     s_cur_rt->dirty = s_cur_rt->drawn = 1;
+        s_cur_rt->gen++;
     gl_check("draw_program");
 }
 
@@ -3104,6 +3579,7 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     Consts k;
     uint32_t bytes = b->count * (uint32_t)sizeof(Nv2aVertex), off = 0;
 
+    s_tm.draws++;
     if (b->program) {
         draw_program(s, b);
         return;
@@ -3174,6 +3650,7 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     set_output_state(rs);
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)b->count);
     s_cur_rt->dirty = s_cur_rt->drawn = 1;
+        s_cur_rt->gen++;
     gl_check("draw");
 }
 
@@ -3362,14 +3839,28 @@ static void be_flip(void)
         }
         shadow_report();
     }
-    for (i = 0; i < MAX_RT; i++)
-        if (s_rt[i].tex)
-            rt_queue(&s_rt[i]);
-    rt_complete_all();          /* one wait for the GPU, not one per surface */
+    if (resident_on()) {
+        /* Last flip's readbacks, which the GPU has finished, then this one's. */
+        rt_complete_all();
+        for (i = 0; i < MAX_RT; i++)
+            if (s_rt[i].tex)
+                rt_queue(&s_rt[i]);
+    } else {
+        for (i = 0; i < MAX_RT; i++)
+            if (s_rt[i].tex)
+                rt_queue(&s_rt[i]);
+        rt_complete_all();      /* one wait for the GPU, not one per surface */
+    }
     /* Read the surface in again on the next draw: between frames the CPU
      * may write it (image blits, a title clearing it by hand). */
     s_cur_rt = NULL;
     s_frame++;
+    s_tm.frames++;
+    for (i = 0; i < MAX_RT; i++)
+        if (s_rt[i].tex)
+            watch_guard(&s_rt[i], 1);
+    tm_gpu_frame();
+    tm_report();
     gl_check("flip");
     if (texstat_on())
         texstat_report();
@@ -3385,7 +3876,8 @@ static void be_flip(void)
  * current target is written back when it is left or at the flip, as before. */
 static void be_sync(void)
 {
-    if (s_ready) {
+    s_tm.syncs++;
+    if (s_ready && !resident_on()) {
         rt_complete_all();
         gl_check("sync");
     }
@@ -3597,14 +4089,50 @@ static void be_present(uint32_t fb_va, uint32_t pitch)
         }
     }
     gl_check("present");
-    nf_gl_swap();
+    {
+        double t1 = texstat_now_ms();
+        nf_gl_swap();
+        s_tm.swap_ms += texstat_now_ms() - t1;
+        s_tm.present_ms += t1 - now;
+    }
     /* Back to the surfaces; the next bind sets target and viewport. */
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_fbo);
     gl_check("swap");
+    s_tm.in_ms += texstat_now_ms() - now;
+}
+
+/* The executor's calls, timed for RECOMP_GPUBE_TIMING (s_tm.in_ms). */
+static void tm_clear(const Nv2aSurface *s, const Nv2aRenderState *rs, uint32_t flags,
+                     uint32_t argb, uint32_t zstencil)
+{
+    double t0 = texstat_now_ms();
+    be_clear(s, rs, flags, argb, zstencil);
+    s_tm.in_ms += texstat_now_ms() - t0;
+}
+
+static void tm_draw(const Nv2aSurface *s, const Nv2aBatch *b)
+{
+    double t0 = texstat_now_ms();
+    be_draw(s, b);
+    s_tm.in_ms += texstat_now_ms() - t0;
+}
+
+static void tm_flip(void)
+{
+    double t0 = texstat_now_ms();
+    be_flip();
+    s_tm.in_ms += texstat_now_ms() - t0;
+}
+
+static void tm_sync(void)
+{
+    double t0 = texstat_now_ms();
+    be_sync();
+    s_tm.in_ms += texstat_now_ms() - t0;
 }
 
 /* Vertex programs run here unless RECOMP_GPU_VSH=0 (the executor asks). */
-static Nv2aBackend s_backend = { be_clear, be_draw, be_flip, be_sync,
+static Nv2aBackend s_backend = { tm_clear, tm_draw, tm_flip, tm_sync,
                                  NV2A_BACKEND_CAP_PROGRAM };
 
 /* No GL: hand the work back to the CPU rasteriser, from the next batch on.
