@@ -25,9 +25,10 @@ RECOMP_LANGUAGE=4
 # unset; the old ones come back on exit). Docked rates, in both modes: more
 # heat and battery handheld. A running sys-clk / Horizon OC wins unless
 # NF_CLOCK_FORCE=1.
-#NF_CPU_MHZ=1785
-#NF_GPU_MHZ=768
-#NF_MEM_MHZ=1600
+NF_CPU_MHZ=1785
+NF_GPU_MHZ=768
+NF_MEM_MHZ=1600
+NF_CLOCK_FORCE=1
 # Or, with those unset: the same rates while docked only.
 #NF_DOCK_BOOST=1
 

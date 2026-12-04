@@ -47,6 +47,7 @@
 #include <time.h>
 
 #include "video_player.h"
+#include "overlay.h"
 #include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
@@ -299,6 +300,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     SDL_Texture *tex = NULL;
     uint32_t tex_bpp = 0;
     uint64_t shown_seq = 0, t_title = 0, flips_title = 0;
+    double fps_shown = 0.0;
     const char *e;
     int vsync, scale, quit = 0, guest_done = 0, dirty = 1;
 
@@ -381,6 +383,24 @@ int xbox_HostWindowMain(int (*guest_main)(void))
          * the loop. */
         if (SDL_WaitEventTimeout(&ev, shown_seq ? 100 : 16)) {
             do {
+                /* The overlay menu's keys on a desktop: F1 opens it. */
+                if (ev.type == SDL_KEYDOWN) {
+                    unsigned k = 0;
+                    switch (ev.key.keysym.sym) {
+                    case SDLK_F1:     k = OVL_TOGGLE; break;
+                    case SDLK_UP:     k = OVL_UP; break;
+                    case SDLK_DOWN:   k = OVL_DOWN; break;
+                    case SDLK_LEFT:   k = OVL_LEFT; break;
+                    case SDLK_RIGHT:  k = OVL_RIGHT; break;
+                    case SDLK_RETURN: k = OVL_OK; break;
+                    case SDLK_ESCAPE: k = OVL_BACK; break;
+                    }
+                    if (k == OVL_TOGGLE || (k && xbox_OverlayMenuOpen())) {
+                        xbox_OverlayInput(k);
+                        dirty = 1;
+                        continue;
+                    }
+                }
                 /* Keys for the pad stand-in, and the window events that
                  * release them; it only reads the event. */
                 xbox_InputSdlEvent(&ev);
@@ -396,6 +416,17 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                     dirty = 1;
             } while (SDL_PollEvent(&ev));
         }
+
+#if defined(__SWITCH__)
+        {
+            extern unsigned xbox_nx_menu_edges(void);   /* input/xinput_nx.c */
+            unsigned k = xbox_nx_menu_edges();
+            if (k) {
+                xbox_OverlayInput(k);
+                dirty = 1;
+            }
+        }
+#endif
 
         pthread_mutex_lock(&s_lock);
         seq = s_ready_seq;
@@ -438,6 +469,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             SDL_RenderClear(ren);
             if (tex)
                 SDL_RenderCopy(ren, tex, NULL, NULL);
+            xbox_OverlayDraw(ren, fps_shown);
             SDL_RenderPresent(ren);
         }
 
@@ -445,9 +477,11 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         if (now - t_title >= 1000) {
             uint64_t f = __atomic_load_n(&s_flips, __ATOMIC_RELAXED);
             char tb[192];
+            fps_shown = t_title ? (double)(f - flips_title) * 1000.0
+                                  / (double)(now - t_title) : 0.0;
+            dirty = 1;
             snprintf(tb, sizeof tb, "%s | FPS: %.1f | draws: %u", s_title,
-                     t_title ? (double)(f - flips_title) * 1000.0 / (double)(now - t_title)
-                             : 0.0,
+                     fps_shown,
                      (unsigned)__atomic_load_n(&s_frame_draws, __ATOMIC_RELAXED));
             SDL_SetWindowTitle(win, tb);
             t_title = now;

@@ -87,6 +87,59 @@ static void nx_pad_init(void)
     s_ready = 1;
 }
 
+/* The overlay menu (video/overlay.c): opened by a tap of Minus (pressed and
+ * released with no other button), driven by the d-pad, A and B, and while it
+ * is open the game reads idle pads. Its own pad states, so the game's edges
+ * are not consumed here. Called by the window loop. */
+extern int xbox_OverlayMenuOpen(void) __attribute__((weak));
+
+static PadState s_menu[2];
+static int      s_menu_ready, s_minus_down, s_minus_spoilt;
+
+unsigned xbox_nx_menu_edges(void)
+{
+    u64 held = 0, down = 0;
+    unsigned k = 0;
+    int i;
+
+    mutexLock(&s_lock);
+    if (!s_ready)
+        nx_pad_init();
+    if (!s_menu_ready) {
+        padInitialize(&s_menu[0], HidNpadIdType_Handheld);
+        padInitialize(&s_menu[1], HidNpadIdType_No1);
+        s_menu_ready = 1;
+    }
+    for (i = 0; i < 2; i++) {
+        padUpdate(&s_menu[i]);
+        held |= padGetButtons(&s_menu[i]);
+        down |= padGetButtonsDown(&s_menu[i]);
+    }
+    mutexUnlock(&s_lock);
+
+    if (down & HidNpadButton_Minus) {
+        s_minus_down = 1;
+        s_minus_spoilt = (held & ~(u64)HidNpadButton_Minus & 0xFFFF) != 0;
+    } else if (s_minus_down) {
+        if (held & ~(u64)HidNpadButton_Minus & 0xFFFF)
+            s_minus_spoilt = 1;
+        if (!(held & HidNpadButton_Minus)) {
+            if (!s_minus_spoilt)
+                k |= 0x01;                      /* OVL_TOGGLE */
+            s_minus_down = 0;
+        }
+    }
+    if (xbox_OverlayMenuOpen && xbox_OverlayMenuOpen()) {
+        if (down & HidNpadButton_AnyUp)    k |= 0x02;
+        if (down & HidNpadButton_AnyDown)  k |= 0x04;
+        if (down & HidNpadButton_AnyLeft)  k |= 0x08;
+        if (down & HidNpadButton_AnyRight) k |= 0x10;
+        if (down & HidNpadButton_A)        k |= 0x20;
+        if (down & HidNpadButton_B)        k |= 0x40;
+    }
+    return k;
+}
+
 /* Bit mask of the slots that make up each player, from what is connected
  * now (see the top of the file). Called with s_lock held. */
 static void nx_assign(unsigned mask[NX_PADS])
@@ -221,6 +274,10 @@ int xbox_nx_pad_read(unsigned port, uint16_t *digital, uint8_t analog[8],
 
     if (!mask[port])
         return 0;
+    if (xbox_OverlayMenuOpen && xbox_OverlayMenuOpen()) {
+        b = 0;
+        l.x = l.y = r.x = r.y = 0;
+    }
 
     *digital = 0;
     if (b & HidNpadButton_Up)     *digital |= 0x0001;

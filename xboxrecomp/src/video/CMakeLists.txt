@@ -22,6 +22,6 @@ else()
     # (fb_present_sdl.c), which then also pumps the events the game
     # controllers are read from.
     find_package(SDL2 REQUIRED)
-    target_sources(xbox_video PRIVATE fb_present_sdl.c)
+    target_sources(xbox_video PRIVATE fb_present_sdl.c overlay.c)
     target_link_libraries(xbox_video PUBLIC SDL2::SDL2)
 endif()
