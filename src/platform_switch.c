@@ -1,0 +1,738 @@
+/*
+ * Nintendo Switch glue (libnx homebrew, hbloader): the program's folder, the
+ * settings file, the log, clocks, crashes, and starting the other image.
+ * Adapted from flatout2-sw's src/switch_nx.c.
+ *
+ *   folder    the NRO's own (argv[0]), sdmc:/switch/nightfire by default
+ *   settings  nightfire_env.txt there, KEY=VALUE per line, '#' comments --
+ *             a console has no environment
+ *   log       nightfire_log.txt there: stdout and stderr go to memory and a
+ *             thread writes them to the card twice a second (an SD write per
+ *             flush made boot half a minute long in the NFSU2 port); an
+ *             nxlink host gets them instead when the NRO was sent with
+ *             `nxlink -s`
+ *   handoff   XLaunchNewImage (main.c xbox_relaunch) asks hbloader to load
+ *             the other NRO next and leaves; the variables that carry the
+ *             launch travel in nightfire_handoff.txt (see nf_platform_exec)
+ *
+ * Kept apart from main.c: <switch.h> and the runtime's Win32 vocabulary
+ * define some of the same names.
+ */
+#include <switch.h>
+#include <SDL.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <malloc.h>
+#include <pthread.h>
+#include <stdalign.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/iosupport.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "nightfire.h"
+
+#define NF_DIR_DEFAULT "sdmc:/switch/nightfire"
+
+extern ptrdiff_t g_xbox_mem_offset;
+extern __thread uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi;
+/* win32_compat.c: every guest memory view unmapped, heap pages handed back. */
+void xbox_nx_release_memory(void);
+
+static char s_dir[256] = NF_DIR_DEFAULT;
+static u64 s_t0;
+
+/* ── The log ───────────────────────────────────────────────────── */
+
+#define LOG_CAP (512u * 1024u)
+
+static Mutex  s_log_lock;
+static char  *s_log_buf;
+static size_t s_log_len;
+static int    s_log_fd = -1;
+static int    s_log_bol = 1;
+
+static void log_drain_locked(void)
+{
+    size_t off = 0;
+    while (off < s_log_len) {
+        ssize_t w = write(s_log_fd, s_log_buf + off, s_log_len - off);
+        if (w <= 0)
+            break;
+        off += (size_t)w;
+    }
+    s_log_len = 0;
+}
+
+static void log_put_locked(const char *p, size_t n)
+{
+    if (s_log_len + n > LOG_CAP)
+        log_drain_locked();
+    if (n > LOG_CAP) {
+        (void)!write(s_log_fd, p, n);
+        return;
+    }
+    memcpy(s_log_buf + s_log_len, p, n);
+    s_log_len += n;
+}
+
+static ssize_t log_write_r(struct _reent *r, void *fd, const char *ptr, size_t len)
+{
+    size_t i = 0;
+    (void)r; (void)fd;
+    mutexLock(&s_log_lock);
+    while (i < len) {
+        const char *nl;
+        size_t n;
+        if (s_log_bol) {
+            /* Integer formatting only: this runs inside the fprintf that
+             * wrote the line, and a nested %f shares newlib's per-thread
+             * dtoa buffer with it (flatout2-sw). */
+            char ts[24];
+            u64 ms = armTicksToNs(armGetSystemTick() - s_t0) / 1000000ull;
+            int k = snprintf(ts, sizeof ts, "[%4llu.%03llu] ",
+                             (unsigned long long)(ms / 1000),
+                             (unsigned long long)(ms % 1000));
+            if (k > 0)
+                log_put_locked(ts, (size_t)k);
+            s_log_bol = 0;
+        }
+        nl = memchr(ptr + i, '\n', len - i);
+        n = nl ? (size_t)(nl - (ptr + i)) + 1 : len - i;
+        log_put_locked(ptr + i, n);
+        i += n;
+        if (nl)
+            s_log_bol = 1;
+    }
+    mutexUnlock(&s_log_lock);
+    return (ssize_t)len;
+}
+
+static int log_open_r(struct _reent *r, void *fs, const char *path, int flags, int mode)
+{
+    (void)r; (void)fs; (void)path; (void)flags; (void)mode;
+    return 0;
+}
+
+static int log_close_r(struct _reent *r, void *fd)
+{
+    (void)r; (void)fd;
+    return 0;
+}
+
+static int log_fstat_r(struct _reent *r, void *fd, struct stat *st)
+{
+    (void)r; (void)fd;
+    memset(st, 0, sizeof *st);
+    st->st_mode = S_IFCHR;
+    return 0;
+}
+
+static const devoptab_t s_log_dev = {
+    .name       = "log",
+    .structSize = sizeof(int),
+    .open_r     = log_open_r,
+    .close_r    = log_close_r,
+    .write_r    = log_write_r,
+    .fstat_r    = log_fstat_r,
+};
+
+/* locked_ok = 0 on the crash and exit paths: a stopped thread may hold the
+ * lock, and the buffer is written out anyway. */
+static void log_flush(int locked_ok)
+{
+    if (locked_ok) {
+        fflush(stdout);
+        fflush(stderr);
+    }
+    if (s_log_fd < 0)
+        return;
+    if (locked_ok) {
+        mutexLock(&s_log_lock);
+        log_drain_locked();
+        mutexUnlock(&s_log_lock);
+    } else {
+        int got = mutexTryLock(&s_log_lock);
+        log_drain_locked();
+        if (got)
+            mutexUnlock(&s_log_lock);
+    }
+}
+
+static void log_flusher(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        svcSleepThread(500000000ull);
+        log_flush(1);
+    }
+}
+
+/* append: started by the other image, whose log this continues. */
+static int log_open(int append)
+{
+    static Thread t;
+    char path[300];
+
+    snprintf(path, sizeof path, "%s/nightfire_log.txt", s_dir);
+    s_log_buf = (char *)malloc(LOG_CAP);
+    s_log_fd = open(path, O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC), 0644);
+    if (!s_log_buf || s_log_fd < 0 || AddDevice(&s_log_dev) < 0)
+        return 0;
+    if (!freopen("log:", "w", stdout))
+        return 0;
+    dup2(fileno(stdout), fileno(stderr));
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IOLBF, 0);
+    /* A libnx thread, not a pthread: it is not stopped with the others on
+     * the way out (nx_exit), and it is what keeps the tail of a hang that is
+     * closed from HOME, which flushes nothing. */
+    if (R_SUCCEEDED(threadCreate(&t, log_flusher, NULL, NULL, 0x4000, 0x2C, -2)))
+        threadStart(&t);
+    return 1;
+}
+
+/* ── Settings ──────────────────────────────────────────────────── */
+
+/* KEY=VALUE lines into the environment. Returns 0 when there is no file. */
+static int load_env_file(const char *name)
+{
+    char path[300], line[1024];
+    FILE *f;
+
+    snprintf(path, sizeof path, "%s/%s", s_dir, name);
+    if (!(f = fopen(path, "r")))
+        return 0;
+    while (fgets(line, sizeof line, f)) {
+        char *eq, *end = line + strlen(line);
+        while (end > line && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' '))
+            *--end = 0;
+        if (!line[0] || line[0] == '#' || !(eq = strchr(line, '=')) || eq == line)
+            continue;
+        *eq = 0;
+        setenv(line, eq + 1, 1);
+        printf("[switch] %s: %s=%s\n", name, line, eq + 1);
+    }
+    fclose(f);
+    return 1;
+}
+
+/* ── Clocks ────────────────────────────────────────────────────────
+ *
+ * NF_CPU_MHZ / NF_GPU_MHZ / NF_MEM_MHZ in nightfire_env.txt: run the CPU,
+ * GPU and memory at that clock (the closest the hardware lists, never above
+ * the request; capped at 1785 / 921.6 / 1600 MHz). Unset = the system's.
+ * Through clkrst (8.0.0+) or pcv; the old rates come back on exit. The
+ * system resets clocks on dock/undock, after sleep and back from HOME, so a
+ * thread applies them again every second while the game has focus, and
+ * every 250 ms for 5 s after a focus, dock or performance-mode change.
+ * NF_DOCK_BOOST=1 with those unset: 1785 / 768 / 1600 MHz while docked only.
+ * A clock manager (sys-clk, Horizon OC) wins unless NF_CLOCK_FORCE=1; a rate
+ * already at or above the request is left alone; a module put back more than
+ * 5 times in 30 s without an applet event is given up to whoever does it. */
+static struct {
+    const char *env, *name;
+    PcvModule mod;
+    PcvModuleId id;
+    u32 cap_hz, want_hz, old_hz, set_hz;
+    int open, fights;
+    u64 fight_t0;
+    ClkrstSession s;
+} s_clk[3] = {
+    { "NF_CPU_MHZ", "CPU",    PcvModule_CpuBus, PcvModuleId_CpuBus, 1785000000u },
+    { "NF_GPU_MHZ", "GPU",    PcvModule_GPU,    PcvModuleId_GPU,    921600000u },
+    { "NF_MEM_MHZ", "memory", PcvModule_EMC,    PcvModuleId_EMC,    1600000000u },
+};
+static int s_clk_rst = -1;                 /* 1 clkrst, 0 pcv, -1 not up */
+static int s_dock_only;
+static volatile int s_clk_stop;
+static Thread s_clk_thread;
+static int s_clk_thread_up;
+static UEvent s_clk_wake;
+static AppletHookCookie s_clk_hook;
+
+static Result clk_get(int i, u32 *hz)
+{
+    return s_clk_rst ? clkrstGetClockRate(&s_clk[i].s, hz) : pcvGetClockRate(s_clk[i].mod, hz);
+}
+
+static Result clk_set(int i, u32 hz)
+{
+    return s_clk_rst ? clkrstSetClockRate(&s_clk[i].s, hz) : pcvSetClockRate(s_clk[i].mod, hz);
+}
+
+/* The highest listed rate not above want (want itself without a list). */
+static u32 clk_pick(int i, u32 want)
+{
+    u32 rates[64], best = 0;
+    s32 n = 0;
+    PcvClockRatesListType type;
+    Result rc = s_clk_rst
+        ? clkrstGetPossibleClockRates(&s_clk[i].s, rates, 64, &type, &n)
+        : pcvGetPossibleClockRates(s_clk[i].mod, rates, 64, &type, &n);
+    if (R_FAILED(rc) || n <= 0 || type != PcvClockRatesListType_Discrete)
+        return want;
+    for (s32 k = 0; k < n; k++)
+        if (rates[k] <= want && rates[k] > best)
+            best = rates[k];
+    return best ? best : want;
+}
+
+/* Is another process serving this name? (sys-clk's own check.) */
+static int clk_service_running(const char *name)
+{
+    Handle h;
+    Result rc = smRegisterService(&h, smEncodeName(name), false, 1);
+    if (R_SUCCEEDED(rc)) {
+        smUnregisterService(smEncodeName(name));
+        svcCloseHandle(h);
+        return 0;
+    }
+    return rc == MAKERESULT(21, 4);       /* sm: AlreadyRegistered */
+}
+
+static int is_docked(void)
+{
+    return appletGetOperationMode() == AppletOperationMode_Console;
+}
+
+static void clk_restore(void)
+{
+    int i;
+    if (s_clk_rst < 0)
+        return;
+    s_clk_stop = 1;
+    appletUnhook(&s_clk_hook);
+    ueventSignal(&s_clk_wake);
+    if (s_clk_thread_up) {
+        threadWaitForExit(&s_clk_thread);
+        threadClose(&s_clk_thread);
+        s_clk_thread_up = 0;
+    }
+    for (i = 0; i < 3; i++)
+        if (s_clk[i].set_hz && s_clk[i].old_hz)
+            clk_set(i, s_clk[i].old_hz);
+    for (i = 0; i < 3; i++)
+        if (s_clk[i].open)
+            clkrstCloseSession(&s_clk[i].s);
+    if (s_clk_rst)
+        clkrstExit();
+    else
+        pcvExit();
+    s_clk_rst = -1;
+}
+
+/* Runs on the thread that pumps applet messages (SDL's event loop). */
+static void clk_hook(AppletHookType hook, void *param)
+{
+    (void)param;
+    if (hook == AppletHookType_OnFocusState || hook == AppletHookType_OnOperationMode
+        || hook == AppletHookType_OnPerformanceMode || hook == AppletHookType_OnResume)
+        ueventSignal(&s_clk_wake);
+}
+
+static void clk_keeper(void *arg)
+{
+    unsigned logged = 0, fast = 0;
+    u64 freq = armGetSystemTickFreq();
+    (void)arg;
+    while (!s_clk_stop) {
+        if (R_SUCCEEDED(waitSingle(waiterForUEvent(&s_clk_wake),
+                                   fast ? 250000000ull : 1000000000ull)))
+            fast = 20;
+        else if (fast)
+            fast--;
+        if (s_clk_stop || appletGetFocusState() != AppletFocusState_InFocus)
+            continue;
+        if (s_dock_only && !is_docked())
+            continue;
+        for (int i = 0; i < 3; i++) {
+            u32 hz = 0;
+            u64 now;
+            if (!s_clk[i].set_hz || R_FAILED(clk_get(i, &hz)) || hz == s_clk[i].set_hz)
+                continue;
+            if (hz > s_clk[i].set_hz) {
+                printf("[clock] %s raised to %u MHz by someone else: left to them\n",
+                       s_clk[i].name, hz / 1000000u);
+                s_clk[i].set_hz = 0;
+                continue;
+            }
+            now = armGetSystemTick();
+            if (!fast) {
+                if (!s_clk[i].fights || now - s_clk[i].fight_t0 > 30 * freq) {
+                    s_clk[i].fights = 0;
+                    s_clk[i].fight_t0 = now;
+                }
+                if (++s_clk[i].fights > 5) {
+                    printf("[clock] %s keeps going back to %u MHz: another clock tool "
+                           "has it\n", s_clk[i].name, hz / 1000000u);
+                    s_clk[i].set_hz = 0;
+                    continue;
+                }
+            }
+            clk_set(i, s_clk[i].set_hz);
+            if (logged++ < 8)
+                printf("[clock] %s was reset to %u MHz, back to %u MHz\n", s_clk[i].name,
+                       hz / 1000000u, s_clk[i].set_hz / 1000000u);
+        }
+    }
+}
+
+static void clk_apply(void)
+{
+    static const double boost_mhz[3] = { 1785, 768, 1600 };
+    const char *db = getenv("NF_DOCK_BOOST");
+    int i, any = 0;
+
+    for (i = 0; i < 3; i++) {
+        const char *e = getenv(s_clk[i].env);
+        double mhz = e ? atof(e) : 0;
+        s_clk[i].want_hz = mhz > 0 ? (u32)(mhz * 1e6 + 0.5) : 0;
+        if (s_clk[i].want_hz > s_clk[i].cap_hz)
+            s_clk[i].want_hz = s_clk[i].cap_hz;
+        any |= s_clk[i].want_hz != 0;
+    }
+    if (!any && db && *db == '1') {
+        for (i = 0; i < 3; i++)
+            s_clk[i].want_hz = (u32)(boost_mhz[i] * 1e6);
+        s_dock_only = any = 1;
+    }
+    if (any) {
+        const char *f = getenv("NF_CLOCK_FORCE");
+        const char *tool = clk_service_running("hoc:clk") ? "Horizon OC"
+                         : clk_service_running("sys:clk") ? "sys-clk" : NULL;
+        if (tool && !(f && *f == '1')) {
+            printf("[clock] %s is running: NF_*_MHZ / NF_DOCK_BOOST ignored "
+                   "(NF_CLOCK_FORCE=1 overrides)\n", tool);
+            any = 0;
+        }
+    }
+    if (any) {
+        if (hosversionAtLeast(8, 0, 0) && R_SUCCEEDED(clkrstInitialize()))
+            s_clk_rst = 1;
+        else if (R_SUCCEEDED(pcvInitialize()))
+            s_clk_rst = 0;
+        else {
+            printf("[clock] neither clkrst nor pcv is available: clocks unchanged\n");
+            any = 0;
+        }
+    }
+    if (!any)
+        return;
+    for (i = 0; i < 3; i++) {
+        u32 hz, now = 0;
+        Result rc;
+        if (!s_clk[i].want_hz)
+            continue;
+        if (s_clk_rst) {
+            if (R_FAILED(rc = clkrstOpenSession(&s_clk[i].s, s_clk[i].id, 3))) {
+                printf("[clock] %s: no clkrst session (0x%X)\n", s_clk[i].name, rc);
+                continue;
+            }
+            s_clk[i].open = 1;
+        }
+        clk_get(i, &s_clk[i].old_hz);
+        hz = clk_pick(i, s_clk[i].want_hz);
+        if (s_dock_only && !is_docked()) {
+            s_clk[i].set_hz = hz;           /* the keeper sets it once docked */
+            continue;
+        }
+        if (s_clk[i].old_hz >= hz) {
+            printf("[clock] %s already at %u MHz (asked %u): left alone\n", s_clk[i].name,
+                   s_clk[i].old_hz / 1000000u, s_clk[i].want_hz / 1000000u);
+            continue;
+        }
+        rc = clk_set(i, hz);
+        clk_get(i, &now);
+        if (R_SUCCEEDED(rc))
+            s_clk[i].set_hz = now ? now : hz;
+        printf("[clock] %s %u -> %u MHz (asked %u)%s\n", s_clk[i].name,
+               s_clk[i].old_hz / 1000000u, now / 1000000u, s_clk[i].want_hz / 1000000u,
+               R_FAILED(rc) ? " -- refused" : "");
+    }
+    ueventCreate(&s_clk_wake, true);
+    appletHook(&s_clk_hook, clk_hook, NULL);
+    /* Above the guest threads (0x3B): at 0x3F they starved it (flatout2-sw). */
+    if (R_SUCCEEDED(threadCreate(&s_clk_thread, clk_keeper, NULL, NULL, 0x4000, 0x2C, -2))
+        && R_SUCCEEDED(threadStart(&s_clk_thread)))
+        s_clk_thread_up = 1;
+}
+
+/* ── Threads, and leaving ──────────────────────────────────────────
+ *
+ * hbloader runs the next NRO in this same process once main() returns, and
+ * unmaps this one first. Horizon cannot end another thread, so every thread
+ * still running would execute unmapped code; they are paused instead
+ * (svcSetThreadActivity), which needs their handles: every pthread goes
+ * through __wrap_pthread_create (CMake --wrap), SDL's own threads included. The guest memory, code memory over heap
+ * blocks, is unmapped so the next image's heap gets those pages back. The
+ * exit itself has to happen on the main thread: the next NRO takes the
+ * thread it is entered on for its main thread, with the main thread's
+ * handle, and libnx mutexes name their owner by that handle. */
+#define NX_MAX_THREADS 512
+static Handle s_threads[NX_MAX_THREADS];
+static volatile int s_next_load;
+
+static void reg_add(Handle h)
+{
+    for (int i = 0; i < NX_MAX_THREADS; i++) {
+        Handle z = 0;
+        if (__atomic_compare_exchange_n(&s_threads[i], &z, h, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return;
+    }
+}
+
+static void reg_del(Handle h)
+{
+    for (int i = 0; i < NX_MAX_THREADS; i++) {
+        Handle x = h;
+        if (__atomic_compare_exchange_n(&s_threads[i], &x, 0, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return;
+    }
+}
+
+/* libnx starts every pthread at priority 59 with the process's core mask
+ * but on core 0, where they would all stay: Horizon does not migrate them.
+ * Each new thread gets the next of cores 0-2 as its preferred core. Never
+ * core 3: Eden reports mask 0xF, and priority 59 does not time-slice there
+ * (nfsu2-sw: busy threads on it starved each other). */
+static void nx_spread(void)
+{
+    static int next = 1;                 /* core 0 has the main thread */
+    u64 mask = 0;
+    int k, core;
+
+    if (R_FAILED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)))
+        return;
+    mask &= 0x7u;
+    if (!mask || !(mask & (mask - 1)))
+        return;                          /* one core: nothing to spread */
+    k = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED);
+    if (k == 1)
+        fprintf(stderr, "[switch] threads spread over core mask 0x%llX\n",
+                (unsigned long long)mask);
+    k %= __builtin_popcountll(mask);
+    for (core = 0; core < 3; core++)
+        if (((mask >> core) & 1u) && k-- == 0)
+            break;
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, (u32)mask);
+}
+
+struct nx_start { void *(*fn)(void *); void *arg; };
+
+static void *nx_thread_start(void *p)
+{
+    struct nx_start s = *(struct nx_start *)p;
+    Handle h = threadGetCurHandle();
+    void *r;
+
+    free(p);
+    reg_add(h);
+    nx_spread();
+    r = s.fn(s.arg);
+    reg_del(h);
+    return r;
+}
+
+int __real_pthread_create(pthread_t *t, const pthread_attr_t *a,
+                          void *(*fn)(void *), void *arg);
+int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *a,
+                          void *(*fn)(void *), void *arg)
+{
+    struct nx_start *s = (struct nx_start *)malloc(sizeof *s);
+    int rc;
+
+    if (!s)
+        return EAGAIN;
+    s->fn = fn;
+    s->arg = arg;
+    rc = __real_pthread_create(t, a, nx_thread_start, s);
+    if (rc)
+        free(s);
+    return rc;
+}
+
+/* SDL's audio thread asks for SDL_THREAD_PRIORITY_TIME_CRITICAL, which SDL's
+ * Switch port maps to 59, the time-sliced priority: it waited behind busy
+ * guest threads in 10 ms slices and the output had gaps (flatout2-sw). It
+ * gets 0x2B instead; RECOMP_NX_AUDIO_PRIO=0 leaves it at 59. */
+int __real_SDL_SYS_SetThreadPriority(int prio);
+int __wrap_SDL_SYS_SetThreadPriority(int prio)
+{
+    const char *e = getenv("RECOMP_NX_AUDIO_PRIO");
+    if (prio == 3 /* SDL_THREAD_PRIORITY_TIME_CRITICAL */ && !(e && *e == '0')
+            && R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2B)))
+        return 0;
+    return __real_SDL_SYS_SetThreadPriority(prio);
+}
+
+static void nx_exit(void)
+{
+    Handle self = threadGetCurHandle();
+    int paused = 0;
+
+    clk_restore();
+    for (int i = 0; i < NX_MAX_THREADS; i++) {
+        Handle h = s_threads[i];
+        if (h && h != self
+                && R_SUCCEEDED(svcSetThreadActivity(h, ThreadActivity_Paused)))
+            paused++;
+    }
+    if (self != envGetMainThreadHandle()) {
+        /* exit() from a guest thread (the title quitting): hbloader cannot
+         * take over from here, see above. Back to the HOME menu. */
+        fprintf(stderr, "[switch] exit on a guest thread: ending the process\n");
+        log_flush(0);
+        svcExitProcess();
+    }
+    fprintf(stderr, "[switch] %d threads paused, %s\n", paused,
+            s_next_load ? "starting the other image" : "back to hbloader");
+    xbox_nx_release_memory();
+    log_flush(0);
+    /* Not exit's stdio cleanup: a paused thread may hold a stream's lock. */
+    _exit(0);
+}
+
+/* ── Crashes ───────────────────────────────────────────────────── */
+
+alignas(16) u8 __nx_exception_stack[0x4000];
+u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
+
+void __libnx_exception_handler(ThreadExceptionDump *ctx)
+{
+    fprintf(stderr, "[CRASH] exception %u at PC=0x%lx far=0x%lx (guest VA 0x%08X)\n",
+            ctx->error_desc, (unsigned long)ctx->pc.x, (unsigned long)ctx->far.x,
+            (uint32_t)(ctx->far.x - (uintptr_t)g_xbox_mem_offset));
+    fprintf(stderr, "  lr=0x%lx sp=0x%lx (nf_platform_init at %p: subtract to get an"
+                    " ELF address)\n", (unsigned long)ctx->lr.x, (unsigned long)ctx->sp.x,
+            (void *)nf_platform_init);
+    fprintf(stderr, "  Xbox regs: eax=0x%08X ecx=0x%08X edx=0x%08X esp=0x%08X\n",
+            g_eax, g_ecx, g_edx, g_esp);
+    fprintf(stderr, "  Xbox regs: ebx=0x%08X esi=0x%08X edi=0x%08X\n", g_ebx, g_esi, g_edi);
+    log_flush(0);
+    svcExitProcess();
+}
+
+/* ── The two calls main.c makes ────────────────────────────────── */
+
+#define NF_HANDOFF_FILE "nightfire_handoff.txt"
+
+void nf_platform_init(int argc, char **argv, char *exe_dir, size_t cap)
+{
+    char handoff[300];
+    struct stat st;
+    int handed;
+
+    s_t0 = armGetSystemTick();
+    if (argc > 0 && argv[0] && strncmp(argv[0], "sdmc:/", 6) == 0) {
+        char *slash;
+        snprintf(s_dir, sizeof s_dir, "%s", argv[0]);
+        if ((slash = strrchr(s_dir, '/')) != NULL && slash > s_dir + 5)
+            *slash = 0;
+        else
+            snprintf(s_dir, sizeof s_dir, NF_DIR_DEFAULT);
+    }
+    snprintf(exe_dir, cap, "%s", s_dir);
+    mkdir(s_dir, 0755);
+    snprintf(handoff, sizeof handoff, "%s/" NF_HANDOFF_FILE, s_dir);
+    handed = stat(handoff, &st) == 0;
+
+    socketInitializeDefault();
+    if (nxlinkStdio() < 0) {
+        socketExit();
+        if (!log_open(handed))
+            fprintf(stderr, "[switch] log device unavailable\n");
+    }
+    atexit(nx_exit);
+
+    if (!load_env_file("nightfire_env.txt"))
+        printf("[switch] no %s/nightfire_env.txt: default settings\n", s_dir);
+    /* Last, over the settings: what the other image handed over. */
+    if (handed) {
+        load_env_file(NF_HANDOFF_FILE);
+        remove(handoff);
+    }
+    {
+        char game[300];
+        snprintf(game, sizeof game, "%s/game", s_dir);
+        setenv("RECOMP_GAME_DIR", game, 0);
+    }
+    {
+        u64 total = 0, used = 0;
+        AppletType at = appletGetAppletType();
+        svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+        printf("[switch] %s, applet type %d (%s), memory %lu MB total / %lu MB used\n",
+               argc > 0 && argv[0] ? argv[0] : "?", (int)at,
+               (at == AppletType_Application || at == AppletType_SystemApplication)
+                   ? "title override, full memory"
+                   : "applet mode: start it from a game (hold R) for full memory",
+               (unsigned long)(total >> 20), (unsigned long)(used >> 20));
+    }
+    clk_apply();
+}
+
+/* prog: <folder>/nightfire or <folder>/nightfire_driving (main.c). hbloader
+ * loads <prog>.nro once this program has left. The environment does not
+ * survive that, so the variables main.c just set for the other image go
+ * through NF_HANDOFF_FILE, which its nf_platform_init reads and deletes.
+ * Returns only when the handoff could not be set up (errno says why). */
+void nf_platform_exec(const char *prog)
+{
+    static const char *const carry[] = {
+        "RECOMP_LAUNCH_PATH", "RECOMP_LAUNCH_TITLEID", "RECOMP_CMDLINE",
+        "RECOMP_LAUNCH_DATA_FILE",
+    };
+    char nro[300], handoff[300];
+    struct stat st;
+    FILE *f;
+    Result rc;
+
+    snprintf(nro, sizeof nro, "%s.nro", prog);
+    if (stat(nro, &st) != 0) {
+        errno = ENOENT;
+        return;
+    }
+    if (!envHasNextLoad()) {
+        fprintf(stderr, "[switch] this loader cannot start another NRO\n");
+        errno = ENOSYS;
+        return;
+    }
+    snprintf(handoff, sizeof handoff, "%s/" NF_HANDOFF_FILE, s_dir);
+    if (!(f = fopen(handoff, "w")))
+        return;
+    for (size_t i = 0; i < sizeof carry / sizeof carry[0]; i++)
+        if (getenv(carry[i]))
+            fprintf(f, "%s=%s\n", carry[i], getenv(carry[i]));
+    fclose(f);
+    if (R_FAILED(rc = envSetNextLoad(nro, nro))) {
+        fprintf(stderr, "[switch] envSetNextLoad(%s) failed: 0x%X\n", nro, rc);
+        remove(handoff);
+        errno = EIO;
+        return;
+    }
+    s_next_load = 1;
+    fprintf(stderr, "[switch] next load: %s\n", nro);
+    if (threadGetCurHandle() == envGetMainThreadHandle())
+        exit(0);
+    /* A guest thread: the main thread runs the window (fb_present_sdl.c),
+     * which leaves through exit(0) on SDL_QUIT. This thread waits to be
+     * paused there. */
+    {
+        SDL_Event ev;
+        memset(&ev, 0, sizeof ev);
+        ev.type = SDL_QUIT;
+        if (SDL_PushEvent(&ev) <= 0) {
+            fprintf(stderr, "[switch] cannot reach the main thread (%s)\n", SDL_GetError());
+            exit(0);
+        }
+    }
+    for (;;)
+        svcSleepThread(1000000000ull);
+}

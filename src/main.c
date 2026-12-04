@@ -234,6 +234,7 @@ static void nf_thread(void *(*fn)(void *))
 
 /* ── Faults ────────────────────────────────────────────────── */
 
+#if !defined(__SWITCH__)
 /* Trapped device pages (APU, AC'97, USB OHCI) fault here and are serviced;
  * anything else is reported with the guest registers and ends the run. */
 static void nf_fault(int sig, siginfo_t *si, void *ucv)
@@ -278,6 +279,12 @@ static void nf_install_fault_handler(void)
     sigaction(SIGFPE, &sa, NULL);
     sigaction(SIGILL, &sa, NULL);
 }
+#else
+/* Horizon has no signals: the device registers are reached through the MMIO
+ * accessors (tools/lift.sh), and platform_switch.c's CPU exception handler
+ * reports crashes. */
+static void nf_install_fault_handler(void) {}
+#endif
 
 static void *log_flush_thread(void *unused)
 {

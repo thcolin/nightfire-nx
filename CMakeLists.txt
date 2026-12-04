@@ -22,7 +22,7 @@ foreach(t d3d8_gamma d3d8_smoke d3d8_states_smoke d3d8_a8)
 endforeach()
 
 if(NINTENDO_SWITCH)
-    set(NF_PLATFORM_SOURCES src/platform_switch.c)
+    set(NF_PLATFORM_SOURCES src/platform_switch.c src/gl_context_egl.c)
 else()
     set(NF_PLATFORM_SOURCES src/platform_posix.c)
 endif()
@@ -58,3 +58,37 @@ endfunction()
 
 nightfire_add_exe(nightfire main)
 nightfire_add_exe(nightfire_driving driving)
+
+# ── Nintendo Switch homebrew (devkitA64 + libnx), switch/build.sh ──
+#
+# Two NROs from the two images, side by side in sdmc:/switch/nightfire/:
+# XLaunchNewImage has hbloader load the other one (src/platform_switch.c).
+if(NINTENDO_SWITCH)
+    set(NF_SWITCH_ICON "" CACHE FILEPATH "256x256 JPEG icon (libnx default when empty)")
+    set(NF_NACP "${CMAKE_CURRENT_BINARY_DIR}/nightfire.nacp")
+    nx_generate_nacp(OUTPUT "${NF_NACP}"
+        NAME "007 NightFire"
+        AUTHOR "Electronic Arts / port"
+        VERSION "1.0.0")
+    # The lifted chunks are huge straight-line functions: -O2 keeps GCC's
+    # memory and time per chunk sane; the code relies on wrapping integer
+    # arithmetic and on type punning through guest memory.
+    file(GLOB NF_SWITCH_GEN_SOURCES "${NF_GEN_DIR}/main/*.c" "${NF_GEN_DIR}/driving/*.c")
+    set_source_files_properties(${NF_SWITCH_GEN_SOURCES} PROPERTIES
+        COMPILE_OPTIONS "-O2;-w;-fno-strict-aliasing;-fwrapv")
+    foreach(t nightfire nightfire_driving)
+        # switch-sdl2's GL path is EGL on switch-mesa; gl_context_egl.c too.
+        target_link_libraries(${t} PRIVATE EGL glapi drm_nouveau nx m)
+        target_include_directories(${t} PRIVATE "${DEVKITPRO}/portlibs/switch/include")
+        # platform_switch.c: every thread's handle, to pause them on the way
+        # out, and SDL's audio thread above the time-sliced priority.
+        target_link_options(${t} PRIVATE
+            "LINKER:--wrap=pthread_create"
+            "LINKER:--wrap=SDL_SYS_SetThreadPriority")
+        if(NF_SWITCH_ICON)
+            nx_create_nro(${t} NACP "${NF_NACP}" ICON "${NF_SWITCH_ICON}")
+        else()
+            nx_create_nro(${t} NACP "${NF_NACP}")
+        endif()
+    endforeach()
+endif()

@@ -1,0 +1,45 @@
+# nightfire_env.txt -- KEY=VALUE per line, '#' comments. Sits next to the
+# NROs as sdmc:/switch/nightfire/nightfire_env.txt and is read by both
+# images at start; the log lists every setting it took
+# ("[switch] nightfire_env.txt: KEY=VALUE"). switch/build.sh stages this
+# copy only when the card has none, so edits there are kept.
+# A value set here wins over the built-in default (src/main.c nf_setup).
+
+# Language the dashboard reports (XC_LANGUAGE): 1 English, 2 Japanese,
+# 3 German, 4 French, 5 Spanish, 6 Italian.
+RECOMP_LANGUAGE=4
+
+# The extracted disc (default.xbe, Driving.xbe, ...). Default: game/ next to
+# the NROs.
+#RECOMP_GAME_DIR=sdmc:/switch/nightfire/game
+
+# 0: the CPU rasteriser draws every frame (slow, always there). Unset: the
+# GL back end, when it is built in.
+#RECOMP_GPU_BACKEND=0
+
+# enhanced: what the console does not have (src/manual_*.c). Default: as on
+# the console.
+#NF_MODE=enhanced
+
+# Clocks, MHz (the hardware's closest rate not above it; the system's when
+# unset; the old ones come back on exit). Docked rates, in both modes: more
+# heat and battery handheld. A running sys-clk / Horizon OC wins unless
+# NF_CLOCK_FORCE=1.
+#NF_CPU_MHZ=1785
+#NF_GPU_MHZ=768
+#NF_MEM_MHZ=1600
+# Or, with those unset: the same rates while docked only.
+#NF_DOCK_BOOST=1
+
+# Buttons by label (Switch A = Xbox A, the default) or by position
+# (Switch B = Xbox A, as the Xbox pad is laid out).
+#RECOMP_PAD_LAYOUT=position
+# 0: no HD rumble.
+#RECOMP_RUMBLE=0
+
+# 0: SDL's audio thread stays at the time-sliced priority 59.
+#RECOMP_NX_AUDIO_PRIO=0
+
+# Seconds without guest progress before the watchdog reports (and ends the
+# run).
+#RECOMP_WATCHDOG_SECS=60
