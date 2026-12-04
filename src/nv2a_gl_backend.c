@@ -1207,8 +1207,6 @@ static int device_up(void)
         const char *v[4] = { s_glsl_head, cq_define(), s_glsl_c, s_glsl_full_vs };
         s_vs_full = stage(GL_VERTEX_SHADER, v, 4, "full vertex");
     }
-    for (j = 0; j < 3; j++)
-        s_fs_uber[j] = stage(GL_FRAGMENT_SHADER, full_fs(j), 9, "full pixel (general)");
     glGenProgramPipelines(1, &s_pipe);
 
     glGenVertexArrays(1, &s_vao);
@@ -1248,7 +1246,7 @@ static int device_up(void)
         glDeleteTextures(1, &t);
     }
 
-    if (!s_vs_simple || !s_fs_simple[0] || !s_fs_simple[1] || !s_vs_full || !s_fs_uber[0]
+    if (!s_vs_simple || !s_fs_simple[0] || !s_fs_simple[1] || !s_vs_full
             || !s_pipe || !s_vao || !s_fbo || !s_rfbo) {
         be_fail("shaders did not build");
         return 0;
@@ -3390,7 +3388,7 @@ static int wbuf_on(const Nv2aRenderState *rs)
         on = !(e && e[0] == '0');
     }
     return on && rs && rs->z_perspective && rs->depth_max > 0.0f
-        && s_fs_simple[2] && s_fs_simple[3] && s_fs_uber[1] && s_fs_uber[2];
+        && s_fs_simple[2] && s_fs_simple[3];
 }
 
 /* wd for wbuf_on. The main game sets SET_CLIP_MIN = SET_CLIP_MAX = 16777215
@@ -3574,11 +3572,11 @@ static void tx(Txt *t, const char *fmt, ...)
  * from UF. Same operations in the same order: the result is the general
  * shader's, which RECOMP_GPUBE_RC_CHECK=1 checks (rc_check).
  *
- * A setup's shader is made once (key: a hash of the setup), on a compile
- * thread with a context of its own sharing this one's objects (nf_gl_worker)
- * where the platform gives one, the general shader drawing until it is
- * ready; else here, at once. RECOMP_GPUBE_RC_SPECIAL=0 keeps the general
- * shader for everything; RECOMP_GPUBE_ASYNC_COMPILE=0 compiles here. */
+ * A setup's shader is made once (key: a hash of the setup), here, at once:
+ * about 20 ms on the Switch. With RECOMP_GPUBE_ASYNC_COMPILE=1, on a compile
+ * thread with a context of its own sharing this one's objects (nf_gl_worker),
+ * the general shader drawing until it is ready (see rc_worker_start).
+ * RECOMP_GPUBE_RC_SPECIAL=0 keeps the general shader for everything. */
 static const char s_glsl_rc_helpers[] =
 "float mi0(float x) { return max(x, 0.0); }\n"
 "vec3  mi0(vec3 x)  { return max(x, 0.0); }\n"
@@ -3843,11 +3841,17 @@ static void *rc_worker(void *arg)
     return NULL;
 }
 
+/* RECOMP_GPUBE_ASYNC_COMPILE=1 compiles the setups' shaders on the compile
+ * thread. Off by default: on the Switch (switch-mesa 20.1, nouveau) a
+ * program linked on that shared, surfaceless context drew white from the
+ * main one, with no GL error (measured 2026-12-04: the title white at 50 fps
+ * with it, right without it); and a setup's shader compiles in about 20 ms
+ * there, so the thread saves little. */
 static void rc_worker_start(void)
 {
     const char *e = getenv("RECOMP_GPUBE_ASYNC_COMPILE");
     pthread_t th;
-    if (!rc_on() || (e && e[0] == '0'))
+    if (!rc_on() || !(e && e[0] == '1'))
         return;
     s_wk = 1;
     if (pthread_create(&th, NULL, rc_worker, NULL) != 0)
@@ -3857,6 +3861,17 @@ static void rc_worker_start(void)
 }
 
 static void rc_check(RcProg *e, int wbuf, const Consts *k, const FullConsts *f);
+
+/* The general full pixel shader, made the first time one is needed: with
+ * RECOMP_GPUBE_RC_SPECIAL=0, a setup whose own shader is not ready or did
+ * not build, and rc_check. It took 4.2-4.4 s to compile on the Switch, each
+ * of the three; a setup's own shader takes about 20 ms there. */
+static GLuint uber_fs(int wbuf)
+{
+    if (!s_fs_uber[wbuf])
+        s_fs_uber[wbuf] = stage(GL_FRAGMENT_SHADER, full_fs(wbuf), 9, "full pixel (general)");
+    return s_fs_uber[wbuf];
+}
 
 /* The pixel shader for this batch's setup: its own when it is made, the
  * general one meanwhile. */
@@ -3869,7 +3884,7 @@ static GLuint rc_fs(const FullConsts *f, const Consts *k, int wbuf)
     int st;
 
     if (!rc_on())
-        return s_fs_uber[wbuf];
+        return uber_fs(wbuf);
     if (check < 0) {
         const char *c = getenv("RECOMP_GPUBE_RC_CHECK");
         check = c && c[0] == '1';
@@ -3882,13 +3897,13 @@ static GLuint rc_fs(const FullConsts *f, const Consts *k, int wbuf)
             break;
     }
     if (i == RC_CACHE)
-        return s_fs_uber[wbuf];             /* full */
+        return uber_fs(wbuf);             /* full */
     if (!e->key) {
         e->key = key;
         e->src = rc_source(f, wbuf);
         if (!e->src) {
             e->state = 3;
-            return s_fs_uber[wbuf];
+            return uber_fs(wbuf);
         }
         s_rc_made++;
         if (s_wk == 1 && !check) {
@@ -3911,7 +3926,7 @@ static GLuint rc_fs(const FullConsts *f, const Consts *k, int wbuf)
     }
     if (st != 2) {
         s_rc_fallback++;
-        return s_fs_uber[wbuf];
+        return uber_fs(wbuf);
     }
     if (check && !e->checked) {
         e->checked = 1;
@@ -3937,7 +3952,7 @@ static void rc_check(RcProg *e, int wbuf, const Consts *k, const FullConsts *f)
     Consts kk = *k;
     uint32_t i, s, off, differ = 0, differ8 = 0;
     float worst = 0.0f;
-    GLuint progs[2] = { s_fs_uber[wbuf], e->fs };
+    GLuint progs[2] = { uber_fs(wbuf), e->fs };
     float *out[2] = { a, b };
     int pass;
 
