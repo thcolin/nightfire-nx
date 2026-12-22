@@ -185,6 +185,8 @@ extern ptrdiff_t g_xbox_mem_offset;
     X(glGetProgramBinary, PFNGLGETPROGRAMBINARYPROC) \
     X(glDrawArrays, PFNGLDRAWARRAYSPROC) \
     X(glDrawElements, PFNGLDRAWELEMENTSPROC) \
+    X(glDrawArraysInstanced, PFNGLDRAWARRAYSINSTANCEDPROC) \
+    X(glVertexAttribDivisor, PFNGLVERTEXATTRIBDIVISORPROC) \
     X(glGenQueries, PFNGLGENQUERIESPROC) \
     X(glBeginQuery, PFNGLBEGINQUERYPROC) \
     X(glEndQuery, PFNGLENDQUERYPROC) \
@@ -495,10 +497,12 @@ static void td_collect(int report, uint32_t frames)
  *   clamp     no GL_DEPTH_CLAMP
  *   seamless  no GL_TEXTURE_CUBE_MAP_SEAMLESS
  *   relayout  swizzle relayout on the CPU (RECOMP_GPUBE_GPU_RELAYOUT=0)
+ *   points    points made into squares on the CPU (NV2A_BACKEND_CAP_POINTS off)
  * YUY2 and the other formats fast_decode does not list are decoded on the
  * CPU (nv2a_backend_decode_texture) in any case. */
 enum { SAFE_565 = 1, SAFE_UNSYNC = 2, SAFE_PBO = 4, SAFE_BGRA = 8, SAFE_VSH = 16,
-       SAFE_RC = 32, SAFE_CLAMP = 64, SAFE_SEAMLESS = 128, SAFE_RELAYOUT = 256 };
+       SAFE_RC = 32, SAFE_CLAMP = 64, SAFE_SEAMLESS = 128, SAFE_RELAYOUT = 256,
+       SAFE_POINTS = 512 };
 
 static uint32_t safe(uint32_t what)
 {
@@ -506,7 +510,7 @@ static uint32_t safe(uint32_t what)
         { "565", SAFE_565 }, { "unsync", SAFE_UNSYNC }, { "pbo", SAFE_PBO },
         { "bgra", SAFE_BGRA }, { "vsh", SAFE_VSH }, { "rc", SAFE_RC | SAFE_VSH },
         { "clamp", SAFE_CLAMP }, { "seamless", SAFE_SEAMLESS },
-        { "relayout", SAFE_RELAYOUT }, { "all", ~0u },
+        { "relayout", SAFE_RELAYOUT }, { "points", SAFE_POINTS }, { "all", ~0u },
     };
     static int read;
     static uint32_t on;
@@ -4099,6 +4103,8 @@ static int resolve_alias(const Nv2aBatch *b)
         const char *e = getenv("RECOMP_GPUBE_RESOLVE");
         on = aa_1x() && !(e && !strcmp(e, "draw"));
     }
+    if (b->program && b->program->points)
+        return 0;
     if (!on || !r || r->sx != 1 || r->sy != 1 || r->swz || !rc || !(b->stage_valid & 1))
         return 0;
     if (rs->blend_enable || rs->alpha_test_enable || rs->stencil_enable
@@ -4164,6 +4170,8 @@ typedef struct {
     float pa[4];                /* aa_sx, aa_sy, near z, clip at near z */
     float pf[4];                /* fog enable, mode, param 0, param 1 */
     float cf[4];                /* oFog before the program writes it (carry_fog) */
+    float pt[4];                /* points: size (< 0 oPts), sprite */
+    float ps[4][4];             /* a sprite's far corner, per stage */
 } ProgConsts;
 static ProgConsts s_prog_last;
 static uint32_t s_prog_off, s_prog_gen;
@@ -4251,7 +4259,12 @@ static void draw_full(const Nv2aBatch *b)
  * near-plane clip of nv2a_pb_exec.c, then this file's full vertex shader.
  * Every value is `precise`: the compiler may neither fuse a multiply and an
  * add nor reorder a sum, as the C does neither. Programs compile once,
- * synchronously -- a draw is never skipped. */
+ * synchronously -- a draw is never skipped.
+ *
+ * Points are raster_points' squares: one instance each, its four corners in
+ * the order of that function's two triangles. GL's own points would not do:
+ * dropped whole once the centre leaves the view, square in surface pixels
+ * where an anti-aliased surface is not, and no larger than the driver says. */
 
 typedef struct {
     uint64_t key;
@@ -4347,8 +4360,10 @@ static size_t prog_glsl(const Nv2aProgramBatch *pb, char *buf, size_t cap)
         tx(&t, "#define ZSAT %d\n", e && e[0] == '1');
     }
     tx(&t, "%s", s_glsl_c);
-    tx(&t, "layout(std140) uniform UP { vec4 c[%u]; vec4 pa; vec4 pf; vec4 cf; };\n",
-       NV2A_VSH_CONSTANTS);
+    tx(&t, "layout(std140) uniform UP { vec4 c[%u]; vec4 pa; vec4 pf; vec4 cf;%s };\n",
+       NV2A_VSH_CONSTANTS, pb->points ? " vec4 pt; vec4 ps[4];" : "");
+    if (pb->points)
+        tx(&t, "precise float psz;\n");
     for (a = 0; a < NV2A_VSH_INPUTS; a++)
         if ((pb->input_mask >> a) & 1)
             tx(&t, "layout(location = %u) in vec4 v%u;\n", a, a);
@@ -4471,7 +4486,7 @@ static size_t prog_glsl(const Nv2aProgramBatch *pb, char *buf, size_t cap)
     tx(&t,
        "  VX x;\n"
        "  x.pos = op; x.d0 = c01(o3); x.d1 = c01(o4); x.fog = o5;\n"
-       "  x.t0 = o9; x.t1 = o10; x.t2 = o11; x.t3 = o12;\n"
+       "  x.t0 = o9; x.t1 = o10; x.t2 = o11; x.t3 = o12;\n%s"
        "  return x;\n"
        "}\n"
        /* transform_vertex, backend_full_from_xf, the full vertex shader, and
@@ -4482,7 +4497,7 @@ static size_t prog_glsl(const Nv2aProgramBatch *pb, char *buf, size_t cap)
        "  VX x = prog();\n"
        "  precise vec4 pos = x.pos;\n"
        "  if (floatBitsToUint(pos.w) == 0u) pos.w = 1.0;\n"
-       "  pos.x = pos.x * pa.x; pos.y = pos.y * pa.y;\n"
+       "  pos.x = pos.x * pa.x; pos.y = pos.y * pa.y;\n%s"
        "  precise float w = pos.w, rhw = 1.0 / w;\n"
        "  precise float wc = w > 0.0 ? 1.0 / max(rhw, 1e-20) : w;\n"
        "  if (SNAP != 0) pos.xy = trunc(pos.xy * 16.0) / 16.0;\n"
@@ -4495,8 +4510,18 @@ static size_t prog_glsl(const Nv2aProgramBatch *pb, char *buf, size_t cap)
        "  v_rw = rhw; v_wv = w;\n"
        "  float cd0 = w - 1e-3, cd1 = pa.w != 0.0 ? zd : 1.0;\n"
        "  if (isinf(cd0) || isnan(cd0) || isinf(zd) || isnan(zd)) { cd0 = -1.0; cd1 = -1.0; }   /* no position at all */\n"
-       "  gl_ClipDistance[0] = cd0; gl_ClipDistance[1] = cd1;\n"
-       "}\n");
+       "%s  gl_ClipDistance[0] = cd0; gl_ClipDistance[1] = cd1;\n"
+       "}\n",
+       pb->points ? "  psz = pt.x < 0.0 ? o6.x : pt.x;\n" : "",
+       pb->points ?
+       "  vec2 q = vec2(gl_VertexID == 1 || gl_VertexID == 2, gl_VertexID >= 2);\n"
+       "  precise vec2 h = min(psz, 512.0) * 0.5 * pa.xy;\n"
+       "  pos.xy = pos.xy + (q * 2.0 - 1.0) * h;\n"
+       "  if (pt.y != 0.0) {\n"
+       "    x.t0 = vec4(q * ps[0].xy, 0.0, 1.0); x.t1 = vec4(q * ps[1].xy, 0.0, 1.0);\n"
+       "    x.t2 = vec4(q * ps[2].xy, 0.0, 1.0); x.t3 = vec4(q * ps[3].xy, 0.0, 1.0);\n"
+       "  }\n" : "",
+       pb->points ? "  if (!(psz > 0.0)) { cd0 = -1.0; cd1 = -1.0; }\n" : "");
     return t.len < t.cap ? t.len : 0;
 }
 
@@ -4521,7 +4546,7 @@ static GLuint prog_build(const Nv2aProgramBatch *pb)
  * (logged once per program). */
 static Prog *prog_get(const Nv2aProgramBatch *pb)
 {
-    static uint32_t last_words[NV2A_VSH_SLOTS][4], last_len, last_mask;
+    static uint32_t last_words[NV2A_VSH_SLOTS][4], last_len, last_mask, last_points;
     static Prog *last;
     static unsigned shown;
     uint64_t key;
@@ -4529,10 +4554,11 @@ static Prog *prog_get(const Nv2aProgramBatch *pb)
     Prog *p;
 
     if (last && pb->length == last_len && pb->input_mask == last_mask
-            && !memcmp(last_words, pb->program, pb->length * 16))
+            && pb->points == last_points && !memcmp(last_words, pb->program, pb->length * 16))
         return last;
     key = fnv64(pb->program, pb->length * 16, 1469598103934665603ull);
-    key = fnv64(&pb->input_mask, sizeof pb->input_mask, key) | 1;
+    key = fnv64(&pb->input_mask, sizeof pb->input_mask, key);
+    key = fnv64(&pb->points, sizeof pb->points, key) | 1;
     slot = (uint32_t)(key ^ (key >> 32)) & (PROG_CACHE - 1);
     for (i = 0; i < PROG_CACHE; i++) {
         p = &s_prog[(slot + i) & (PROG_CACHE - 1)];
@@ -4553,8 +4579,9 @@ static Prog *prog_get(const Nv2aProgramBatch *pb)
         p->stride = (GLsizei)(16 * n);
         ms = texstat_now_ms() - t0;
         if (shown++ < 64)
-            glog("[GPUBE] vertex program %016llX: %u instructions, inputs %04X, %s\n",
+            glog("[GPUBE] vertex program %016llX: %u instructions, inputs %04X%s, %s\n",
                     (unsigned long long)key, pb->length, pb->input_mask,
+                    pb->points ? ", points" : "",
                     p->failed ? "FAILED" : "ready");
         if (ms > 50 && shown < 64)
             glog("[GPUBE]   took %.0f ms\n", ms);
@@ -4564,6 +4591,7 @@ static Prog *prog_get(const Nv2aProgramBatch *pb)
     memcpy(last_words, pb->program, pb->length * 16);
     last_len = pb->length;
     last_mask = pb->input_mask;
+    last_points = pb->points;
     last = p;
     return p;
 }
@@ -4579,7 +4607,7 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
     GLuint fs;
     Prog *p;
 
-    if (!pb->index_count || !device_up() || !bind(s, rs))
+    if (!(pb->points ? pb->vertex_count : pb->index_count) || !device_up() || !bind(s, rs))
         return;
     if (resolve_alias(b))
         return;
@@ -4608,13 +4636,21 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
     pc.cf[0] = pc.cf[1] = pc.cf[2] = 0.0f;
     pc.cf[3] = 1.0f;
 #endif
+    memset(pc.pt, 0, sizeof pc.pt);
+    memset(pc.ps, 0, sizeof pc.ps);
+    if (pb->points) {
+        pc.pt[0] = pb->point_size;
+        pc.pt[1] = pb->point_sprite ? 1.0f : 0.0f;
+        for (i = 0; i < 4; i++)
+            memcpy(pc.ps[i], pb->point_scale[i], sizeof pb->point_scale[i]);
+    }
     if (!ub_draw(&k, &f, &pc))
         return;
 
     vbytes = pb->vertex_count * (uint32_t)p->stride;
     if (vbytes && !ring_put(&s_vb, pb->inputs, vbytes, 16, &voff))
         return;
-    if (!ring_put(&s_ib, pb->indices, pb->index_count * 4u, 16, &ioff))
+    if (!pb->points && !ring_put(&s_ib, pb->indices, pb->index_count * 4u, 16, &ioff))
         return;
     for (i = 0; i < NV2A_VSH_INPUTS; i++)
         if ((pb->input_mask >> i) & 1) {
@@ -4628,8 +4664,18 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
     raster_clip(rs);
     set_output_state(rs);
     td_draw(pb->index_count == 6 && pb->vertex_count == 4);
-    glDrawElements(GL_TRIANGLES, (GLsizei)pb->index_count, GL_UNSIGNED_INT,
-                   (const void *)(uintptr_t)ioff);
+    if (pb->points) {
+        for (i = 0; i < NV2A_VSH_INPUTS; i++)
+            if ((mask >> i) & 1)
+                glVertexAttribDivisor(i, 1);
+        glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, (GLsizei)pb->vertex_count);
+        for (i = 0; i < NV2A_VSH_INPUTS; i++)
+            if ((mask >> i) & 1)
+                glVertexAttribDivisor(i, 0);
+    } else {
+        glDrawElements(GL_TRIANGLES, (GLsizei)pb->index_count, GL_UNSIGNED_INT,
+                       (const void *)(uintptr_t)ioff);
+    }
     td_end();
     s_cur_rt->dirty = s_cur_rt->drawn = 1;
     s_cur_rt->gen++;
@@ -5263,7 +5309,7 @@ static void tm_sync(void)
 
 /* Vertex programs run here unless RECOMP_GPU_VSH=0 (the executor asks). */
 static Nv2aBackend s_backend = { tm_clear, tm_draw, tm_flip, tm_sync,
-                                 NV2A_BACKEND_CAP_PROGRAM, be_memory };
+                                 NV2A_BACKEND_CAP_PROGRAM | NV2A_BACKEND_CAP_POINTS, be_memory };
 
 /* No GL: hand the work back to the CPU rasteriser, from the next batch on.
  * Called on the NV2A thread, between the executor's calls into this file. */
@@ -5277,6 +5323,8 @@ void nightfire_gpu_backend_register(void)
 {
     if (safe(SAFE_VSH))
         s_backend.caps &= ~NV2A_BACKEND_CAP_PROGRAM;
+    if (safe(SAFE_POINTS))
+        s_backend.caps &= ~NV2A_BACKEND_CAP_POINTS;
     nv2a_backend_register(&s_backend);
     xbox_FramebufferWindowSetPresenter(be_present);
     glog("[GPUBE] GL back end registered\n");

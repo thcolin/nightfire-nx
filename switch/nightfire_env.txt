@@ -62,7 +62,8 @@ RECOMP_LANGUAGE=4
 #   maps), pbo (synchronous glReadPixels), bgra (vertex colours swapped on the
 #   CPU), vsh (vertex programs on the CPU), rc (no combiners: stage 0 times
 #   diffuse; implies vsh), clamp (no depth clamp), seamless (no seamless cube
-#   maps), relayout (swizzle relayout on the CPU). YUY2 is always CPU-decoded.
+#   maps), relayout (swizzle relayout on the CPU), points (points made into
+#   squares on the CPU). YUY2 is always CPU-decoded.
 #RECOMP_GPUBE_SAFE=all
 # 1: glGetError after every clear, draw, flip and sync (first 50 logged),
 # each new texture logged, every [GPUBE] line flushed at once.

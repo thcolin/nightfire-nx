@@ -3701,6 +3701,24 @@ static void program_fetch(uint32_t index, uint32_t mask, float *out)
     }
 }
 
+/* A point batch's size in pixels, negative for the program's oPts, and
+ * whether its points are sprites, with the texture coordinates of a sprite's
+ * bottom right corner (see raster_points). */
+static int point_setup(float *size, float scale[4][2])
+{
+    int st;
+
+    *size = (s_reg[0x318 / 4] & 1) && batch_uses_program()
+          ? -1.0f : (float)(s_reg[0x43C / 4] & 0x1FF) / 8.0f;
+    for (st = 0; st < 4; st++) {
+        const Texture *t = &s_gpu.texs[st];
+        int norm = tex_size_from_format(t->color);
+        scale[st][0] = norm ? 1.0f : (float)t->width;
+        scale[st][1] = norm ? 1.0f : (float)t->height;
+    }
+    return (s_reg[0x31C / 4] & 1) != 0;
+}
+
 /* The batch as an Nv2aProgramBatch, drawn by the back end. 0 if the program
  * cannot run (no final instruction): the CPU path then refuses it as well. */
 static int draw_program_batch(void)
@@ -3714,11 +3732,9 @@ static int draw_program_batch(void)
     Nv2aTexture tex;
     Nv2aBatch batch;
     float fc[4];
-    int st;
+    int st, points = s_gpu.prim == NV_PRIM_POINTS;
 
-    /* Points become squares on the CPU path (raster_points), which needs
-     * each vertex's position and size first. */
-    if (s_gpu.prim == NV_PRIM_POINTS)
+    if (points && !(s_backend->caps & NV2A_BACKEND_CAP_POINTS))
         return 0;
     if (!(len = nv2a_vsh_program(&words)))
         return 0;
@@ -3746,6 +3762,10 @@ static int draw_program_batch(void)
     for (i = 0; i < n; i++) {
         uint32_t idx = s_gpu.idx[i];
         uint32_t h = (idx * 2654435761u) & (PB_SLOT_TABLE - 1);
+        if (points) {                   /* no indices: each in its place */
+            program_fetch(idx, mask, s_pb_in + (size_t)nv++ * stride * 4);
+            continue;
+        }
         while (s_pb_gen[h] == s_pb_cur && s_pb_key[h] != idx)
             h = (h + 1) & (PB_SLOT_TABLE - 1);
         if (s_pb_gen[h] != s_pb_cur) {
@@ -3782,11 +3802,15 @@ static int draw_program_batch(void)
         break;
     }
 #undef PB_TRI
-    if (!nt)
+    if (!nt && !points)
         return 1;
 
     xf_set_viewport();
     memset(&pb, 0, sizeof pb);
+    if (points) {
+        pb.points = 1;
+        pb.point_sprite = (uint32_t)point_setup(&pb.point_size, pb.point_scale);
+    }
     pb.program = words;
     pb.length = len;
     pb.constants = nv2a_vsh_constants();
@@ -3831,7 +3855,7 @@ static int draw_program_batch(void)
 
     s_gpu.batches_program++;
     s_gpu.verts_program += n;
-    s_gpu.tris_drawn += nt / 3;
+    s_gpu.tris_drawn += points ? 2 * n : nt / 3;
     if (s_gpu.texs[0].valid)
         note_texture_use();
     note_drawn();
@@ -3849,15 +3873,14 @@ static int draw_program_batch(void)
  * combiner reads stage 3 too (a 32x32 mask), and its program writes no oT3. */
 static void raster_points(uint32_t n)
 {
-    int sprite = (s_reg[0x31C / 4] & 1) != 0;
-    int params = (s_reg[0x318 / 4] & 1) != 0 && batch_uses_program();
-    float fixed = (float)(s_reg[0x43C / 4] & 0x1FF) / 8.0f;
+    float fixed, scale[4][2];
+    int sprite = point_setup(&fixed, scale);
     uint32_t i;
 
     for (i = 0; i < n; i++) {
         const Nv2aVshOutput *p = &s_xf[i];
         Nv2aVshOutput q[4];
-        float size = params ? p->psize : fixed, hx, hy;
+        float size = fixed < 0.0f ? p->psize : fixed, hx, hy;
         int k, st;
 
         if (!(size > 0.0f))
@@ -3873,14 +3896,8 @@ static void raster_points(uint32_t n)
             q[k].pos[1] = p->pos[1] + (v * 2.0f - 1.0f) * hy;
             if (sprite)
                 for (st = 0; st < 4; st++) {
-                    const Texture *t = &s_gpu.texs[st];
-                    float su = 1.0f, sv = 1.0f;
-                    if (!tex_size_from_format(t->color)) {
-                        su = (float)t->width;
-                        sv = (float)t->height;
-                    }
-                    q[k].tex[st][0] = u * su;
-                    q[k].tex[st][1] = v * sv;
+                    q[k].tex[st][0] = u * scale[st][0];
+                    q[k].tex[st][1] = v * scale[st][1];
                     q[k].tex[st][2] = 0.0f;
                     q[k].tex[st][3] = 1.0f;
                 }

@@ -165,6 +165,17 @@ typedef struct {
     /* What oFog holds before the program writes it (nv2a_vsh_carry_fog):
      * a program that never writes it gets the fog the last one left. */
     float          carry_fog[4];
+    /* Set only for a back end with NV2A_BACKEND_CAP_POINTS: a list of
+     * vertex_count points, in order, no indices. Each is a square around its
+     * vertex, drawn as the executor's raster_points does: point_size pixels
+     * (negative: the program's oPts.x) times aa_sx, aa_sy, at most 512, none
+     * for a size that is not above 0. With point_sprite every texture stage's
+     * coordinates run 0..point_scale from its top left corner (r 0, q 1);
+     * without, each corner keeps the vertex's own. */
+    uint32_t       points;
+    float          point_size;
+    uint32_t       point_sprite;
+    float          point_scale[4][2];
 } Nv2aProgramBatch;
 #define NV2A_BACKEND_HAS_CARRY_FOG 1   /* Nv2aProgramBatch.carry_fog */
 
@@ -214,6 +225,9 @@ typedef struct {
 
 /* Vertex-program batches arrive untransformed (Nv2aProgramBatch). */
 #define NV2A_BACKEND_CAP_PROGRAM 0x1u
+/* ... those of points too (Nv2aProgramBatch.points); without it the executor
+ * makes the squares. */
+#define NV2A_BACKEND_CAP_POINTS 0x2u
 
 /* Register (or, with NULL, remove) the back end. Call before the title starts
  * submitting work; the executor must also be enabled (RECOMP_PB_EXEC). */
