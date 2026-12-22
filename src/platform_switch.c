@@ -657,6 +657,27 @@ int __wrap_SDL_SYS_SetThreadPriority(int prio)
     return __real_SDL_SYS_SetThreadPriority(prio);
 }
 
+/* The loader's main thread runs at 0x2C, which is not time-sliced: while the
+ * title polls the GPU, no thread of that priority or below gets core 0. 0x3B
+ * is what every pthread has; RECOMP_NX_MAIN_PRIO=0 leaves the loader's. */
+static s32 s_loader_prio = -1;          /* >= 0 once changed, for nx_exit */
+
+static void main_prio_apply(void)
+{
+    const char *e = getenv("RECOMP_NX_MAIN_PRIO");
+    s32 old = -1, prio = -1;
+    Result rc = svcGetThreadPriority(&old, CUR_THREAD_HANDLE);
+
+    if (R_SUCCEEDED(rc) && !(e && *e == '0')
+            && R_SUCCEEDED(rc = svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B)))
+        s_loader_prio = old;
+    if (R_FAILED(rc))
+        fprintf(stderr, "[switch] main thread priority not changed (0x%X)\n", rc);
+    if (R_SUCCEEDED(svcGetThreadPriority(&prio, CUR_THREAD_HANDLE)))
+        fprintf(stderr, "[switch] main thread: priority 0x%X (loader's 0x%X), core %u\n",
+                (unsigned)prio, (unsigned)old, (unsigned)svcGetCurrentProcessorNumber());
+}
+
 static u64 tick_ms(void)
 {
     return armTicksToNs(armGetSystemTick()) / 1000000ull;
@@ -766,6 +787,8 @@ static void nx_exit(void)
         threadClose(&s_log_thread);
         s_log_thread_up = 0;
     }
+    if (s_loader_prio >= 0)              /* hbloader goes on with this thread */
+        svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)s_loader_prio);
     /* Not exit's stdio cleanup: a paused thread may hold a stream's lock.
      * _exit still closes libnx's services (__appExit). */
     _exit(0);
@@ -1148,6 +1171,7 @@ void nf_platform_init(int argc, char **argv, char *exe_dir, size_t cap)
         load_env_file(NF_HANDOFF_FILE);
         remove(handoff);
     }
+    main_prio_apply();
     {
         char game[300];
         snprintf(game, sizeof game, "%s/game", s_dir);

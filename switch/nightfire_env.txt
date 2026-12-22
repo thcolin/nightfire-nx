@@ -43,6 +43,8 @@ RECOMP_LANGUAGE=4
 
 # 0: SDL's audio thread stays at the time-sliced priority 59.
 #RECOMP_NX_AUDIO_PRIO=0
+# 0: the main thread stays at the loader's priority (0x2C), not time-sliced.
+#RECOMP_NX_MAIN_PRIO=0
 
 # Seconds without guest progress before the watchdog reports (and ends the
 # run).
