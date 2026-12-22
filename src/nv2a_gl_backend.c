@@ -498,11 +498,12 @@ static void td_collect(int report, uint32_t frames)
  *   seamless  no GL_TEXTURE_CUBE_MAP_SEAMLESS
  *   relayout  swizzle relayout on the CPU (RECOMP_GPUBE_GPU_RELAYOUT=0)
  *   points    points made into squares on the CPU (NV2A_BACKEND_CAP_POINTS off)
+ *   vtex      a surface read as vertex data goes through guest memory
  * YUY2 and the other formats fast_decode does not list are decoded on the
  * CPU (nv2a_backend_decode_texture) in any case. */
 enum { SAFE_565 = 1, SAFE_UNSYNC = 2, SAFE_PBO = 4, SAFE_BGRA = 8, SAFE_VSH = 16,
        SAFE_RC = 32, SAFE_CLAMP = 64, SAFE_SEAMLESS = 128, SAFE_RELAYOUT = 256,
-       SAFE_POINTS = 512 };
+       SAFE_POINTS = 512, SAFE_VTEX = 1024 };
 
 static uint32_t safe(uint32_t what)
 {
@@ -510,7 +511,8 @@ static uint32_t safe(uint32_t what)
         { "565", SAFE_565 }, { "unsync", SAFE_UNSYNC }, { "pbo", SAFE_PBO },
         { "bgra", SAFE_BGRA }, { "vsh", SAFE_VSH }, { "rc", SAFE_RC | SAFE_VSH },
         { "clamp", SAFE_CLAMP }, { "seamless", SAFE_SEAMLESS },
-        { "relayout", SAFE_RELAYOUT }, { "points", SAFE_POINTS }, { "all", ~0u },
+        { "relayout", SAFE_RELAYOUT }, { "points", SAFE_POINTS },
+        { "vtex", SAFE_VTEX }, { "all", ~0u },
     };
     static int read;
     static uint32_t on;
@@ -551,6 +553,7 @@ static uint32_t s_frame = 1;
 /* Uniform block bindings and texture units, the same for every program. */
 enum { UB_C = 0, UB_F = 1, UB_P = 2 };
 #define UNIT_SCRATCH 15                 /* uploads; no program samples it */
+#define UNIT_STREAM 8                   /* a surface read as vertex data */
 
 static const char s_glsl_head[] = "#version 410 core\n";
 
@@ -903,6 +906,7 @@ static void slots(GLuint p)
     if ((i = glGetUniformBlockIndex(p, "UP")) != GL_INVALID_INDEX) glUniformBlockBinding(p, i, UB_P);
     if ((loc = glGetUniformLocation(p, "t0")) >= 0) glProgramUniform1i(p, loc, 0);
     if ((loc = glGetUniformLocation(p, "rsrc")) >= 0) glProgramUniform1i(p, loc, 0);
+    if ((loc = glGetUniformLocation(p, "vsf")) >= 0) glProgramUniform1i(p, loc, UNIT_STREAM);
     for (i = 0; i < 4; i++) {
         snprintf(n, sizeof n, "tx2[%u]", i);
         if ((loc = glGetUniformLocation(p, n)) >= 0) glProgramUniform1i(p, loc, (GLint)i);
@@ -1583,6 +1587,13 @@ static const char s_relayout_vs[] =
     "    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
     "    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
     "}\n";
+#define GLSL_PEXT \
+    "uint pext(uint e, uint m) {\n" \
+    "    uint r = 0u, bit = 1u;\n" \
+    "    while (m != 0u) { uint low = m & (~m + 1u); if ((e & low) != 0u) r |= bit;\n" \
+    "                      m &= m - 1u; bit <<= 1u; }\n" \
+    "    return r;\n" \
+    "}\n"
 static const char s_relayout_fs[] =
     "uniform uvec4 rp;      /* w, h, mask x, mask y */\n"
     "uniform uint rswz;\n"
@@ -1594,12 +1605,7 @@ static const char s_relayout_fs[] =
     "                      m &= m - 1u; bit <<= 1u; }\n"
     "    return r;\n"
     "}\n"
-    "uint pext(uint e, uint m) {\n"
-    "    uint r = 0u, bit = 1u;\n"
-    "    while (m != 0u) { uint low = m & (~m + 1u); if ((e & low) != 0u) r |= bit;\n"
-    "                      m &= m - 1u; bit <<= 1u; }\n"
-    "    return r;\n"
-    "}\n"
+    GLSL_PEXT
     "void main() {\n"
     "    uint x = uint(gl_FragCoord.x), y = uint(gl_FragCoord.y);\n"
     "    uvec2 s;\n"
@@ -2921,14 +2927,17 @@ static int tex_range_ok(const Nv2aTexture *t)
  * one as a swizzled texture -- reads guest memory, as before. */
 static uint64_t rt_mem_hash(Rt *r);
 
+/* Resident, the surface holds the newest pixels whenever the CPU has not
+ * written its memory since the two were last in step. */
+static int rt_newest(Rt *r)
+{
+    return r->frame == s_frame
+        || (resident_on() && r->mem_known && rt_mem_hash(r) == r->mem_hash);
+}
+
 static int rt_samples_as(Rt *r, const Nv2aTexture *t)
 {
-    if (nv2a_backend_shadow())
-        return 0;
-    /* Resident, the surface holds the newest pixels whenever the CPU has
-     * not written its memory since the two were last in step. */
-    if (r->frame != s_frame
-            && !(resident_on() && r->mem_known && rt_mem_hash(r) == r->mem_hash))
+    if (nv2a_backend_shadow() || !rt_newest(r))
         return 0;
     if (t->cube || t->offset != r->va || t->width != r->w || t->height != r->h
             || r->bpp != 4)
@@ -4172,6 +4181,7 @@ typedef struct {
     float cf[4];                /* oFog before the program writes it (carry_fog) */
     float pt[4];                /* points: size (< 0 oPts), sprite */
     float ps[4][4];             /* a sprite's far corner, per stage */
+    uint32_t sf[4];             /* rt_stream: first pixel, width, masks (0 linear) */
 } ProgConsts;
 static ProgConsts s_prog_last;
 static uint32_t s_prog_off, s_prog_gen;
@@ -4360,8 +4370,11 @@ static size_t prog_glsl(const Nv2aProgramBatch *pb, char *buf, size_t cap)
         tx(&t, "#define ZSAT %d\n", e && e[0] == '1');
     }
     tx(&t, "%s", s_glsl_c);
-    tx(&t, "layout(std140) uniform UP { vec4 c[%u]; vec4 pa; vec4 pf; vec4 cf;%s };\n",
-       NV2A_VSH_CONSTANTS, pb->points ? " vec4 pt; vec4 ps[4];" : "");
+    tx(&t, "layout(std140) uniform UP { vec4 c[%u]; vec4 pa; vec4 pf; vec4 cf;%s%s };\n",
+       NV2A_VSH_CONSTANTS, pb->points ? " vec4 pt; vec4 ps[4];" : "",
+       pb->stream_va ? " uvec4 sf;" : "");
+    if (pb->stream_va)
+        tx(&t, "uniform sampler2D vsf;\nvec4 v%u;\n" GLSL_PEXT, pb->stream_input);
     if (pb->points)
         tx(&t, "precise float psz;\n");
     for (a = 0; a < NV2A_VSH_INPUTS; a++)
@@ -4488,12 +4501,19 @@ static size_t prog_glsl(const Nv2aProgramBatch *pb, char *buf, size_t cap)
        "  x.pos = op; x.d0 = c01(o3); x.d1 = c01(o4); x.fog = o5;\n"
        "  x.t0 = o9; x.t1 = o10; x.t2 = o11; x.t3 = o12;\n%s"
        "  return x;\n"
-       "}\n"
+       "}\n", pb->points ? "  psz = pt.x < 0.0 ? o6.x : pt.x;\n" : "");
+    tx(&t,
        /* transform_vertex, backend_full_from_xf, the full vertex shader, and
         * the two near planes as clip distances (xf_clip_dist: w = 1e-3, and
         * screen z = near z). w > 0 takes the full shader's w exactly; a w at
         * or behind the eye stays as it is for the clipper. */
-       "void main() {\n"
+       "void main() {\n");
+    if (pb->stream_va)
+        tx(&t, "  uint e = sf.x + uint(gl_InstanceID);\n"
+               "  v%u = texelFetch(vsf, ivec2(sf.z != 0u ? uvec2(pext(e, sf.z), pext(e, sf.w))\n"
+               "                                        : uvec2(e %% sf.y, e / sf.y)), 0);\n",
+           pb->stream_input);
+    tx(&t,
        "  VX x = prog();\n"
        "  precise vec4 pos = x.pos;\n"
        "  if (floatBitsToUint(pos.w) == 0u) pos.w = 1.0;\n"
@@ -4512,7 +4532,6 @@ static size_t prog_glsl(const Nv2aProgramBatch *pb, char *buf, size_t cap)
        "  if (isinf(cd0) || isnan(cd0) || isinf(zd) || isnan(zd)) { cd0 = -1.0; cd1 = -1.0; }   /* no position at all */\n"
        "%s  gl_ClipDistance[0] = cd0; gl_ClipDistance[1] = cd1;\n"
        "}\n",
-       pb->points ? "  psz = pt.x < 0.0 ? o6.x : pt.x;\n" : "",
        pb->points ?
        "  vec2 q = vec2(gl_VertexID == 1 || gl_VertexID == 2, gl_VertexID >= 2);\n"
        "  precise vec2 h = min(psz, 512.0) * 0.5 * pa.xy;\n"
@@ -4546,19 +4565,19 @@ static GLuint prog_build(const Nv2aProgramBatch *pb)
  * (logged once per program). */
 static Prog *prog_get(const Nv2aProgramBatch *pb)
 {
-    static uint32_t last_words[NV2A_VSH_SLOTS][4], last_len, last_mask, last_points;
+    static uint32_t last_words[NV2A_VSH_SLOTS][4], last_len, last_mask, last_kind;
     static Prog *last;
     static unsigned shown;
     uint64_t key;
-    uint32_t i, slot, n = 0;
+    uint32_t i, slot, n = 0, kind = pb->points | (pb->stream_va ? pb->stream_input << 1 : 0);
     Prog *p;
 
     if (last && pb->length == last_len && pb->input_mask == last_mask
-            && pb->points == last_points && !memcmp(last_words, pb->program, pb->length * 16))
+            && kind == last_kind && !memcmp(last_words, pb->program, pb->length * 16))
         return last;
     key = fnv64(pb->program, pb->length * 16, 1469598103934665603ull);
     key = fnv64(&pb->input_mask, sizeof pb->input_mask, key);
-    key = fnv64(&pb->points, sizeof pb->points, key) | 1;
+    key = fnv64(&kind, sizeof kind, key) | 1;
     slot = (uint32_t)(key ^ (key >> 32)) & (PROG_CACHE - 1);
     for (i = 0; i < PROG_CACHE; i++) {
         p = &s_prog[(slot + i) & (PROG_CACHE - 1)];
@@ -4581,7 +4600,7 @@ static Prog *prog_get(const Nv2aProgramBatch *pb)
         if (shown++ < 64)
             glog("[GPUBE] vertex program %016llX: %u instructions, inputs %04X%s, %s\n",
                     (unsigned long long)key, pb->length, pb->input_mask,
-                    pb->points ? ", points" : "",
+                    pb->stream_va ? ", points on a surface" : pb->points ? ", points" : "",
                     p->failed ? "FAILED" : "ready");
         if (ms > 50 && shown < 64)
             glog("[GPUBE]   took %.0f ms\n", ms);
@@ -4591,9 +4610,30 @@ static Prog *prog_get(const Nv2aProgramBatch *pb)
     memcpy(last_words, pb->program, pb->length * 16);
     last_len = pb->length;
     last_mask = pb->input_mask;
-    last_points = pb->points;
+    last_kind = kind;
     last = p;
     return p;
+}
+
+/* The surface whose pixels are the count D3DCOLORs at va, 0 if none can stand
+ * in for guest memory: it holds them all, as drawn and newest, and no other
+ * surface kept for the same bytes. */
+static Rt *rt_stream(uint32_t va, uint32_t count)
+{
+    Rt *r = NULL;
+    uint32_t i, hi = va + count * 4;
+
+    for (i = 0; i < MAX_RT; i++)
+        if (s_rt[i].tex && s_rt[i].va < hi && va < s_rt[i].va + rt_bytes(&s_rt[i])) {
+            if (r)
+                return NULL;
+            r = &s_rt[i];
+        }
+    if (!r || r->bpp != 4 || r->fresh || r->tw != r->w || r->th != r->h
+            || r->pitch != r->w * 4 || va < r->va || hi > r->va + r->w * r->h * 4
+            || ((va - r->va) & 3) || !rt_newest(r))
+        return NULL;
+    return r;
 }
 
 static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
@@ -4606,12 +4646,15 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
     uint32_t voff = 0, ioff = 0, vbytes, i, n = 0, mask = 0;
     GLuint fs;
     Prog *p;
+    Rt *src = NULL;
 
     if (!(pb->points ? pb->vertex_count : pb->index_count) || !device_up() || !bind(s, rs))
         return;
     if (resolve_alias(b))
         return;
     if (!(p = prog_get(pb)))
+        return;
+    if (pb->stream_va && !(src = rt_stream(pb->stream_va, pb->vertex_count)))
         return;
 
     full_consts(b, &f);
@@ -4638,11 +4681,19 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
 #endif
     memset(pc.pt, 0, sizeof pc.pt);
     memset(pc.ps, 0, sizeof pc.ps);
+    memset(pc.sf, 0, sizeof pc.sf);
     if (pb->points) {
         pc.pt[0] = pb->point_size;
         pc.pt[1] = pb->point_sprite ? 1.0f : 0.0f;
         for (i = 0; i < 4; i++)
             memcpy(pc.ps[i], pb->point_scale[i], sizeof pb->point_scale[i]);
+    }
+    if (src) {
+        pc.sf[0] = (pb->stream_va - src->va) / 4;
+        pc.sf[1] = src->w;
+        if (src->swz)
+            xbox_swizzle_masks(src->w, src->h, &pc.sf[2], &pc.sf[3]);
+        tex_bind(UNIT_STREAM, GL_TEXTURE_2D, src->tex);
     }
     if (!ub_draw(&k, &f, &pc))
         return;
@@ -4672,6 +4723,7 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
         for (i = 0; i < NV2A_VSH_INPUTS; i++)
             if ((mask >> i) & 1)
                 glVertexAttribDivisor(i, 0);
+        tex_bind(UNIT_STREAM, GL_TEXTURE_2D, 0);    /* drawn into again later */
     } else {
         glDrawElements(GL_TRIANGLES, (GLsizei)pb->index_count, GL_UNSIGNED_INT,
                        (const void *)(uintptr_t)ioff);
@@ -5277,6 +5329,19 @@ static void be_memory(uint32_t va, uint32_t bytes)
     }
 }
 
+static int be_stream(uint32_t va, uint32_t count, const Nv2aSurface *target)
+{
+    Rt *r = s_ready ? rt_stream(va, count) : NULL;
+    uint32_t bytes = SURF_SWZ(target)
+        ? SURF_SWZ_W(target) * SURF_SWZ_H(target) * target->bytes_per_pixel
+        : target->pitch * target->height;
+
+    if (!r || (target->color_va < r->va + rt_bytes(r) && r->va < target->color_va + bytes))
+        return 0;
+    r->last_use = ++s_use;      /* bind(target) must not push it out */
+    return 1;
+}
+
 /* The executor's calls, timed for RECOMP_GPUBE_TIMING (s_tm.in_ms). */
 static void tm_clear(const Nv2aSurface *s, const Nv2aRenderState *rs, uint32_t flags,
                      uint32_t argb, uint32_t zstencil)
@@ -5309,7 +5374,8 @@ static void tm_sync(void)
 
 /* Vertex programs run here unless RECOMP_GPU_VSH=0 (the executor asks). */
 static Nv2aBackend s_backend = { tm_clear, tm_draw, tm_flip, tm_sync,
-                                 NV2A_BACKEND_CAP_PROGRAM | NV2A_BACKEND_CAP_POINTS, be_memory };
+                                 NV2A_BACKEND_CAP_PROGRAM | NV2A_BACKEND_CAP_POINTS, be_memory,
+                                 be_stream };
 
 /* No GL: hand the work back to the CPU rasteriser, from the next batch on.
  * Called on the NV2A thread, between the executor's calls into this file. */
@@ -5325,6 +5391,8 @@ void nightfire_gpu_backend_register(void)
         s_backend.caps &= ~NV2A_BACKEND_CAP_PROGRAM;
     if (safe(SAFE_POINTS))
         s_backend.caps &= ~NV2A_BACKEND_CAP_POINTS;
+    if (safe(SAFE_VTEX))
+        s_backend.stream = NULL;
     nv2a_backend_register(&s_backend);
     xbox_FramebufferWindowSetPresenter(be_present);
     glog("[GPUBE] GL back end registered\n");

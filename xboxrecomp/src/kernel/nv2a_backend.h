@@ -176,6 +176,11 @@ typedef struct {
     float          point_size;
     uint32_t       point_sprite;
     float          point_scale[4][2];
+    /* stream_va not 0 (points only, after Nv2aBackend.stream took it): input
+     * stream_input is left out of input_mask and inputs. Point i's value is
+     * the D3DCOLOR (r, g, b, a in x, y, z, w) at stream_va + 4 * i, read from
+     * the surface that covers it. */
+    uint32_t       stream_va, stream_input;
 } Nv2aProgramBatch;
 #define NV2A_BACKEND_HAS_CARRY_FOG 1   /* Nv2aProgramBatch.carry_fog */
 
@@ -220,6 +225,11 @@ typedef struct {
      * read its pixels as vertex attributes (Nightfire's driving image reads
      * a 128x128 render target as per-vertex colours). */
     void (*memory)(uint32_t va, uint32_t bytes);
+    /* Optional. Whether the back end can read the count 32-bit pixels at va
+     * from a surface it holds, in a draw into target. 1: that array is not
+     * passed to memory, guest memory may stay behind the surface, and the
+     * draw gets it as Nv2aProgramBatch.stream_va. */
+    int (*stream)(uint32_t va, uint32_t count, const Nv2aSurface *target);
 } Nv2aBackend;
 #define NV2A_BACKEND_HAS_MEMORY 1   /* Nv2aBackend.memory */
 

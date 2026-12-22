@@ -296,6 +296,11 @@ static struct {
      * methods leave it. Writing attribute 0 (position) emits a vertex. */
     float      imm_attr[NV_VERTEX_ATTRS][4];
     uint16_t   imm_used;                /* attributes written since BEGIN */
+    /* The attribute this draw reads from a surface (point_stream), 0 none;
+     * and the one whose current value is still only there: attribute, array,
+     * index (imm_settle). */
+    uint32_t   stream, late, late_index;
+    VertexAttr late_attr;
     uint32_t   imm_count;
     int        inline_active;
     uint32_t   draws, verts, nonzero_draws;
@@ -1063,6 +1068,8 @@ static void surface_swizzle_update(void)
                            &s_swz_mx, &s_swz_my);
 }
 
+static void imm_settle(const Nv2aSurface *target);
+
 static void clear_surface(uint32_t param)
 {
     uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
@@ -1080,6 +1087,7 @@ static void clear_surface(uint32_t param)
         if (!s_gpu.color_offset || !s_gpu.pitch || !s_gpu.clip_h || bpp == 0)
             return;
         current_surface(&surf);
+        imm_settle(&surf);
         current_render_state(&rs);
         s_backend->clear(&surf, &rs, param, s_gpu.clear_color,
                          s_gpu.zstencil_clear);
@@ -3743,6 +3751,8 @@ static int draw_program_batch(void)
         near_z = !(e && e[0] == '0');
     }
     mask = nv2a_vsh_input_mask();
+    if (s_gpu.stream)
+        mask &= ~(1u << s_gpu.stream);
     for (i = 0; i < NV2A_VSH_INPUTS; i++)
         stride += (mask >> i) & 1;
 
@@ -3810,6 +3820,10 @@ static int draw_program_batch(void)
     if (points) {
         pb.points = 1;
         pb.point_sprite = (uint32_t)point_setup(&pb.point_size, pb.point_scale);
+    }
+    if (s_gpu.stream) {
+        pb.stream_va = s_gpu.attr[s_gpu.stream].offset + s_gpu.idx[0] * 4;
+        pb.stream_input = s_gpu.stream;
     }
     pb.program = words;
     pb.length = len;
@@ -3913,6 +3927,10 @@ static void raster_batch_program(void)
 
     if (program_on_backend() && draw_program_batch())
         return;
+    if (s_gpu.stream) {                 /* read on this path after all */
+        s_backend->memory(s_gpu.attr[s_gpu.stream].offset + s_gpu.idx[0] * 4, n * 4);
+        s_gpu.stream = 0;
+    }
     if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
         return;
     if (!transform_batch(n))
@@ -4197,6 +4215,63 @@ static int pb_verbose(void)
     return on;
 }
 
+static int surface_overlaps(const Nv2aSurface *s, uint32_t va, uint32_t bytes)
+{
+    uint32_t size = s->swizzled ? s->swz_w * s->swz_h * s->bytes_per_pixel
+                                : s->pitch * s->height;
+    return va < s->color_va + size && s->color_va < va + bytes;
+}
+
+/* A draw that read an array from a surface (point_stream) leaves its last
+ * element as the attribute's current value, which carry_after_draw could not
+ * read. Fetched here, through guest memory, only once it matters: before
+ * target, if given, draws over it, else because it is about to be read. */
+static void imm_settle(const Nv2aSurface *target)
+{
+    uint32_t va = s_gpu.late_attr.offset + s_gpu.late_index * 4;
+    float v[4];
+
+    if (!s_gpu.late || (target && !surface_overlaps(target, va, 4)))
+        return;
+    if (s_backend && s_backend->memory)
+        s_backend->memory(va, 4);
+    if (fetch_attr(&s_gpu.late_attr, s_gpu.late_index, v))
+        memcpy(s_gpu.imm_attr[s_gpu.late], v, sizeof v);
+    s_gpu.late = 0;
+}
+
+/* The attribute of a point batch that is an array of D3DCOLORs lying in a
+ * surface the back end holds and can read itself, 0 if none. The batch reads
+ * it in order, and its program writes no fog: carry_after_draw runs it once
+ * more for that on the last vertex. */
+static uint32_t point_stream(void)
+{
+    const uint32_t (*words)[4];
+    uint32_t a, i, n = s_gpu.idx_count, len, mask;
+    Nv2aSurface target;
+
+    if (s_gpu.prim != NV_PRIM_POINTS || s_gpu.inline_active || !program_on_backend()
+            || !(s_backend->caps & NV2A_BACKEND_CAP_POINTS)
+            || !s_backend->stream || !s_backend->memory)
+        return 0;
+    len = nv2a_vsh_program(&words);
+    for (i = 0; i < len; i++)           /* a write to o5 */
+        if ((words[i][3] >> 12 & 0xF) && (words[i][3] >> 3 & 0x1FF) == 0x105)
+            return 0;
+    for (i = 1; i < n; i++)
+        if (s_gpu.idx[i] != s_gpu.idx[0] + i)
+            return 0;
+    mask = nv2a_vsh_input_mask();
+    current_surface(&target);
+    for (a = 1; a < NV_VERTEX_ATTRS; a++) {
+        const VertexAttr *at = &s_gpu.attr[a];
+        if ((mask >> a & 1) && at->size && at->type == 0 && at->stride == 4 && at->offset
+                && s_backend->stream(at->offset + s_gpu.idx[0] * 4, n, &target))
+            return a;
+    }
+    return 0;
+}
+
 /* What a draw leaves behind on the hardware (xemu's flush_draw and
  * carryover): every attribute read from an array keeps the provoking -- last
  * -- vertex's value as its current one, which a later batch without that
@@ -4213,9 +4288,19 @@ static void carry_after_draw(void)
     if (!s_gpu.idx_count)
         return;
     last = s_gpu.idx[s_gpu.idx_count - 1];
-    for (a = 0; a < NV_VERTEX_ATTRS; a++)
-        if (s_gpu.attr[a].size && fetch_attr(&s_gpu.attr[a], last, v))
+    for (a = 0; a < NV_VERTEX_ATTRS; a++) {
+        if (s_gpu.stream && a == s_gpu.stream) {
+            if (s_gpu.late != a)
+                imm_settle(NULL);
+            s_gpu.late = a;
+            s_gpu.late_attr = s_gpu.attr[a];
+            s_gpu.late_index = last;
+        } else if (s_gpu.attr[a].size && fetch_attr(&s_gpu.attr[a], last, v)) {
             memcpy(s_gpu.imm_attr[a], v, sizeof v);
+            if (a == s_gpu.late)
+                s_gpu.late = 0;
+        }
+    }
     if (batch_uses_program() && !nv2a_vsh_writes_constants()) {
         float in[NV2A_VSH_INPUTS][4];
         Nv2aVshOutput out;
@@ -4240,6 +4325,13 @@ static void draw_primitive(void)
     if (!s_gpu.prim || !s_gpu.idx_count)
         return;
     s_gpu.draws++;
+    if (s_gpu.late && !s_gpu.attr[s_gpu.late].size) {
+        Nv2aSurface target;
+        current_surface(&target);
+        imm_settle(batch_uses_program() && (nv2a_vsh_input_mask() >> s_gpu.late & 1)
+                   ? NULL : &target);
+    }
+    s_gpu.stream = point_stream();
     /* A back end keeping surfaces off guest memory: the vertex arrays this
      * draw reads, so whatever it drew there is written back first. */
     if (s_backend && s_backend->memory && !s_gpu.inline_active) {
@@ -4249,7 +4341,7 @@ static void draw_primitive(void)
                 top = s_gpu.idx[i];
         for (a = 0; a < NV_VERTEX_ATTRS; a++) {
             const VertexAttr *at = &s_gpu.attr[a];
-            if (at->size && at->offset)
+            if (at->size && at->offset && !(s_gpu.stream && a == s_gpu.stream))
                 s_backend->memory(at->offset, top * at->stride + attr_elem_bytes(at));
         }
     }
@@ -4599,6 +4691,10 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
     float *a;
     v.u = param;
 
+    if (s_gpu.late && ((method >= NV097_SET_VERTEX3F && method < NV097_SET_VERTEX4F + 16)
+                       || (method >= NV097_SET_VERTEX_DATA2F_M
+                           && method < NV097_SET_VERTEX_DATA4F_M + NV_VERTEX_ATTRS * 16)))
+        imm_settle(NULL);
     if (method >= NV097_SET_VERTEX4F && method < NV097_SET_VERTEX4F + 16) {
         c = (method - NV097_SET_VERTEX4F) / 4;
         s_gpu.imm_attr[0][c] = v.f;
