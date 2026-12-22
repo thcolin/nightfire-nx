@@ -499,11 +499,12 @@ static void td_collect(int report, uint32_t frames)
  *   relayout  swizzle relayout on the CPU (RECOMP_GPUBE_GPU_RELAYOUT=0)
  *   points    points made into squares on the CPU (NV2A_BACKEND_CAP_POINTS off)
  *   vtex      a surface read as vertex data goes through guest memory
+ *   rt16      a 16-bit surface read as a texture goes through guest memory
  * YUY2 and the other formats fast_decode does not list are decoded on the
  * CPU (nv2a_backend_decode_texture) in any case. */
 enum { SAFE_565 = 1, SAFE_UNSYNC = 2, SAFE_PBO = 4, SAFE_BGRA = 8, SAFE_VSH = 16,
        SAFE_RC = 32, SAFE_CLAMP = 64, SAFE_SEAMLESS = 128, SAFE_RELAYOUT = 256,
-       SAFE_POINTS = 512, SAFE_VTEX = 1024 };
+       SAFE_POINTS = 512, SAFE_VTEX = 1024, SAFE_RT16 = 2048 };
 
 static uint32_t safe(uint32_t what)
 {
@@ -512,7 +513,7 @@ static uint32_t safe(uint32_t what)
         { "bgra", SAFE_BGRA }, { "vsh", SAFE_VSH }, { "rc", SAFE_RC | SAFE_VSH },
         { "clamp", SAFE_CLAMP }, { "seamless", SAFE_SEAMLESS },
         { "relayout", SAFE_RELAYOUT }, { "points", SAFE_POINTS },
-        { "vtex", SAFE_VTEX }, { "all", ~0u },
+        { "vtex", SAFE_VTEX }, { "rt16", SAFE_RT16 }, { "all", ~0u },
     };
     static int read;
     static uint32_t on;
@@ -1461,7 +1462,7 @@ typedef struct {
     int swz;                    /* guest memory holds it swizzled (rt_swz_copy) */
     uint32_t last_use;
     GLuint relay;               /* rt_relayout_gpu's target, same size and format */
-    GLuint snap;                /* rt_snapshot's copy, same size and format */
+    GLuint snap;                /* rt_snapshot's copy, same size, 32-bit */
     uint32_t gen;               /* bumped at every change of its pixels */
     uint32_t snap_gen, snap_mode;   /* what snap holds */
     uint8_t *rb;                /* RECOMP_GPUBE_SAFE=pbo: read back here at once */
@@ -1609,10 +1610,15 @@ static const char s_relayout_fs[] =
     "void main() {\n"
     "    uint x = uint(gl_FragCoord.x), y = uint(gl_FragCoord.y);\n"
     "    uvec2 s;\n"
-    "    if (rswz == 2u) s = uvec2(x, y);   /* a plain copy (rt_snapshot) */\n"
-    "    else if (rswz != 0u) { uint e = pdep(x, rp.z) | pdep(y, rp.w); s = uvec2(e % rp.x, e / rp.x); }\n"
+    "    uint m = rswz & 3u;\n"
+    "    if (m == 2u) s = uvec2(x, y);      /* a plain copy (rt_snapshot) */\n"
+    "    else if (m != 0u) { uint e = pdep(x, rp.z) | pdep(y, rp.w); s = uvec2(e % rp.x, e / rp.x); }\n"
     "    else            { uint e = y * rp.x + x; s = uvec2(pext(e, rp.z), pext(e, rp.w)); }\n"
     "    o_c = texelFetch(rsrc, ivec2(s), 0);\n"
+    "    if ((rswz & 4u) != 0u) {           /* R5G6B5, as d3d8_expand_channel */\n"
+    "        uvec3 n = uvec3(31u, 63u, 31u);\n"
+    "        o_c = vec4(vec3(uvec3(o_c.rgb * vec3(n) + 0.5) * 255u / n) / 255.0, 1.0);\n"
+    "    }\n"
     "}\n";
 
 static GLuint s_relay_prog;
@@ -1709,8 +1715,9 @@ static int rt_relayout_gpu(Rt *r, int swz)
  * attached texture; Nightfire's motion blur in the driving missions reads
  * its own 1280x480 back buffer). mode 1: a linear surface as a swizzled
  * texture reads it, mode 0 a swizzled one as a linear texture (Nightfire
- * samples a 512x512 R5G6B5 surface it drew linear as swizzled). 0 if the
- * pass is off. */
+ * samples a 512x512 R5G6B5 surface it drew linear as swizzled). A 16-bit
+ * surface's copy is 32-bit, with the texels fast_decode makes of it. 0 if
+ * the pass is off. */
 static GLuint rt_snapshot(Rt *r, uint32_t mode)
 {
     uint32_t mx = 0, my = 0;
@@ -1718,14 +1725,14 @@ static GLuint rt_snapshot(Rt *r, uint32_t mode)
     if (!relayout_gpu_ready())
         return 0;
     if (!r->snap)
-        r->snap = rt_new_tex(r->tw, r->th, r->bpp);
+        r->snap = rt_new_tex(r->tw, r->th, 4);
     else if (r->snap_gen == r->gen && r->snap_mode == mode)
         return r->snap;         /* nothing drawn into it since */
     if (mode != 2)
         xbox_swizzle_masks(r->w, r->h, &mx, &my);
     use_prog(s_relay_prog);
     glUniform4ui(s_relay_rp, r->w, r->h, mx, my);
-    glUniform1ui(s_relay_swz, mode);
+    glUniform1ui(s_relay_swz, mode | (r->bpp == 2 ? 4u : 0u));
     fbo_attach(r->snap, 0);
     glViewport(0, 0, (GLsizei)r->tw, (GLsizei)r->th);
     glDisable(GL_SCISSOR_TEST);
@@ -2919,8 +2926,9 @@ static int tex_range_ok(const Nv2aTexture *t)
 
 /* Whether texture t reads surface r exactly as it is: the same bytes, layout
  * and size, in A8R8G8B8, whose decode (fast_decode) copies texels unchanged
- * into the same B8G8R8A8 a surface is drawn in. Not the current target (GL
- * cannot sample what it draws into either), and only a surface made current
+ * into the same B8G8R8A8 a surface is drawn in, or, resident, in R5G6B5,
+ * whose decode rt_snapshot does. Not the current target (GL cannot sample
+ * what it draws into either), and only a surface made current
  * this frame, which therefore holds memory's contents plus its own drawing
  * (or, resident, one whose memory the CPU has not written since).
  * Any other view of a surface's memory -- Nightfire samples a linear 16-bit
@@ -2939,9 +2947,12 @@ static int rt_samples_as(Rt *r, const Nv2aTexture *t)
 {
     if (nv2a_backend_shadow() || !rt_newest(r))
         return 0;
-    if (t->cube || t->offset != r->va || t->width != r->w || t->height != r->h
-            || r->bpp != 4)
+    if (t->cube || t->offset != r->va || t->width != r->w || t->height != r->h)
         return 0;
+    if (r->bpp == 2)
+        return resident_on() && !safe(SAFE_RT16) && tex_levels(t) == 1
+            && ((t->color == 0x05 && r->swz)
+                || (t->color == 0x11 && !r->swz && t->pitch == r->pitch));
     return (t->color == 0x06 && r->swz)                         /* swizzled */
         || (t->color == 0x12 && !r->swz && t->pitch == r->pitch); /* linear */
 }
@@ -2978,7 +2989,7 @@ static GLuint tex_from_surface(const Nv2aTexture *t)
         Rt *r = &s_rt[i];
         if (!r->tex || r->va >= hi || r->va + rt_bytes(r) <= lo)
             continue;
-        if (rt_samples_as(r, t) && r != s_cur_rt)
+        if (rt_samples_as(r, t) && r != s_cur_rt && r->bpp == 4)
             return r->tex;
         if (resident_on()) {
             GLuint v = 0;
