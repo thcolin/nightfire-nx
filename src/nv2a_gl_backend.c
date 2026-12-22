@@ -264,9 +264,9 @@ static void gl_check(const char *where)
 typedef struct {
     uint32_t frames, draws, clears, switches, syncs, forced, snapshots, dropped, vtx, skipped;
     uint32_t aliased;
-    uint32_t reads, uploads, decodes;
+    uint32_t reads, uploads, decodes, wraps;
     uint64_t read_bytes;
-    double   read_ms, upload_ms, decode_ms, present_ms, swap_ms, in_ms, gpu_ms;
+    double   read_ms, upload_ms, decode_ms, present_ms, swap_ms, in_ms, gpu_ms, wrap_ms;
     uint32_t gpu_frames;
 } Timing;
 static Timing s_tm;
@@ -369,7 +369,7 @@ static void tm_report(void)
          "(%.0f KB, %.1f ms; %.1f at once for a texture, %.1f for vertices, %.1f dropped for a "
          "CPU write), "
          "target copies %.1f, uploads %.1f (%.1f ms), texture decodes %.1f (%.1f ms), "
-         "present %.1f ms\n",
+         "present %.1f ms, buffers orphaned %.1f (%.1f ms)\n",
          t->frames, wall, wall / f, t->in_ms / f, (t->read_ms + t->swap_ms) / f,
          t->read_ms / f, t->swap_ms / f, gpu,
          (double)t->draws / f, (double)t->skipped / f, (double)t->aliased / f,
@@ -378,7 +378,7 @@ static void tm_report(void)
          t->read_ms / f, (double)t->forced / f, (double)t->vtx / f, (double)t->dropped / f,
          (double)t->snapshots / f,
          (double)t->uploads / f, t->upload_ms / f, (double)t->decodes / f,
-         t->decode_ms / f, t->present_ms / f);
+         t->decode_ms / f, t->present_ms / f, (double)t->wraps / f, t->wrap_ms / f);
     memset(t, 0, sizeof *t);
     s_tm_t0 = now;
 }
@@ -500,11 +500,12 @@ static void td_collect(int report, uint32_t frames)
  *   points    points made into squares on the CPU (NV2A_BACKEND_CAP_POINTS off)
  *   vtex      a surface read as vertex data goes through guest memory
  *   rt16      a 16-bit surface read as a texture goes through guest memory
+ *   ring      streaming buffers of 8 MB, not RING_BYTES
  * YUY2 and the other formats fast_decode does not list are decoded on the
  * CPU (nv2a_backend_decode_texture) in any case. */
 enum { SAFE_565 = 1, SAFE_UNSYNC = 2, SAFE_PBO = 4, SAFE_BGRA = 8, SAFE_VSH = 16,
        SAFE_RC = 32, SAFE_CLAMP = 64, SAFE_SEAMLESS = 128, SAFE_RELAYOUT = 256,
-       SAFE_POINTS = 512, SAFE_VTEX = 1024, SAFE_RT16 = 2048 };
+       SAFE_POINTS = 512, SAFE_VTEX = 1024, SAFE_RT16 = 2048, SAFE_RING = 4096 };
 
 static uint32_t safe(uint32_t what)
 {
@@ -513,7 +514,8 @@ static uint32_t safe(uint32_t what)
         { "bgra", SAFE_BGRA }, { "vsh", SAFE_VSH }, { "rc", SAFE_RC | SAFE_VSH },
         { "clamp", SAFE_CLAMP }, { "seamless", SAFE_SEAMLESS },
         { "relayout", SAFE_RELAYOUT }, { "points", SAFE_POINTS },
-        { "vtex", SAFE_VTEX }, { "rt16", SAFE_RT16 }, { "all", ~0u },
+        { "vtex", SAFE_VTEX }, { "rt16", SAFE_RT16 }, { "ring", SAFE_RING },
+        { "all", ~0u },
     };
     static int read;
     static uint32_t on;
@@ -1384,7 +1386,15 @@ static void clip_dist(int on)
  * that wait was a fifth of this thread's time in the driving missions (D3D11
  * file, vb_put). Appending unsynchronised never touches what a queued draw
  * still reads, and the buffer is orphaned only when it is full. The vertices,
- * indices and uniform blocks each have one. */
+ * indices and uniform blocks each have one.
+ *
+ * No larger than 2 MB: up to there switch-mesa's nouveau takes the storage
+ * from its suballocator (nouveau_mm_allocate, MM_MAX_ORDER 21), and orphaning
+ * a buffer the GPU still reads gives it other storage. Past it the buffer has
+ * a bo of its own, which nouveau_buffer_transfer_map does not replace: it
+ * waits for the GPU. */
+#define RING_BYTES (2u << 20)
+
 typedef struct {
     GLenum   target;
     GLuint   buf;
@@ -1400,13 +1410,15 @@ static int ring_put(Ring *r, const void *src, uint32_t bytes, uint32_t align, ui
 {
     GLbitfield acc = GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT;
     uint32_t pos = (r->pos + align - 1) / align * align;
+    double t0 = 0;
     void *p;
 
     if (!r->buf)
         glGenBuffers(1, &r->buf);
     glBindBuffer(r->target, r->buf);
     if (bytes > r->size) {
-        r->size = bytes < (8u << 20) ? (8u << 20) : bytes * 2;
+        uint32_t least = safe(SAFE_RING) ? 8u << 20 : RING_BYTES;
+        r->size = bytes <= least ? least : bytes * 2;
         glBufferData(r->target, r->size, NULL, GL_STREAM_DRAW);
         pos = r->size;          /* new storage: map it as a fresh buffer */
     }
@@ -1414,6 +1426,8 @@ static int ring_put(Ring *r, const void *src, uint32_t bytes, uint32_t align, ui
         pos = 0;
         acc = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
         r->gen++;
+        s_tm.wraps++;
+        t0 = texstat_now_ms();
         if (safe(SAFE_UNSYNC))      /* orphan the old storage, as the map would */
             glBufferData(r->target, r->size, NULL, GL_STREAM_DRAW);
     }
@@ -1424,6 +1438,8 @@ static int ring_put(Ring *r, const void *src, uint32_t bytes, uint32_t align, ui
         return 1;
     }
     p = glMapBufferRange(r->target, pos, bytes, acc);
+    if (t0)
+        s_tm.wrap_ms += texstat_now_ms() - t0;
     if (!p)
         return 0;
     memcpy(p, src, bytes);
