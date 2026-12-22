@@ -85,4 +85,5 @@ MESA_GLSL_CACHE_DISABLE=false
 # 1x], RECOMP_GPUBE_REFLECT=full|half|alt [full], RECOMP_GPUBE_RESIDENT [1],
 # RECOMP_GPUBE_WRITEBACK [0], RECOMP_GPUBE_RC_SPECIAL [1: pixel shaders per
 # combiner setup], RECOMP_GPUBE_ASYNC_COMPILE [0: 1 drew white here],
-# RECOMP_GPUBE_TIMING=1|2 (per-second frame and pass times in the log).
+# RECOMP_GPUBE_TIMING=1|2 (per-second frame times in the log; 2 also GPU and
+# pass times).

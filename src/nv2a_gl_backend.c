@@ -282,6 +282,18 @@ static int timing_on(void)
     return on;
 }
 
+/* On the Switch a GL_TIME_ELAPSED query is the wall time between its two ends,
+ * the GPU's idle waits included, so one over a whole frame says nothing: the
+ * GPU time comes from the passes' queries only (RECOMP_GPUBE_TIMING=2). Mesa
+ * returns raw timer ticks, 384 to 625 ns (deko3d.h, dkTimestampToNs). */
+#ifdef __SWITCH__
+#define TM_WALL 1
+#define TM_NS(t) ((t) * 625 / 384)
+#else
+#define TM_WALL 0
+#define TM_NS(t) (t)
+#endif
+
 /* GPU time of each frame, from flip to flip: a GL_TIME_ELAPSED query per
  * frame, read back a few frames later so that reading never waits. */
 #define TM_Q 8
@@ -299,6 +311,8 @@ static void tm_gpu_frame(void)
         s_tm.gpu_frames++;
         return;
     }
+    if (TM_WALL)
+        return;
     if (!s_tm_q[0])
         glGenQueries(TM_Q, s_tm_q);
     if (s_tm_qopen) {
@@ -330,6 +344,7 @@ static void tm_report(void)
 {
     double now = texstat_now_ms(), wall;
     Timing *t = &s_tm;
+    char gpu[32] = "not measured";
     uint32_t f;
 
     if (!timing_on())
@@ -343,8 +358,10 @@ static void tm_report(void)
     wall = now - s_tm_t0;
     f = t->frames ? t->frames : 1;
     td_collect(1, t->frames);
+    if (t->gpu_frames)
+        snprintf(gpu, sizeof gpu, "%.1f ms/frame", t->gpu_ms / t->gpu_frames);
     glog("[GPUBE-TIME] %u frames in %.0f ms (%.1f ms/frame): back end %.1f ms/frame, of which "
-         "waiting on GL %.1f (readback %.1f, swap %.1f); GPU %.1f ms/frame | per frame: "
+         "waiting on GL %.1f (readback %.1f, swap %.1f); GPU %s | per frame: "
          "%.1f draws (%.1f left out, %.1f filters copied), %.1f clears, %.1f surface switches, "
          "%.1f syncs; readbacks %.1f "
          "(%.0f KB, %.1f ms; %.1f at once for a texture, %.1f for vertices, %.1f dropped for a "
@@ -352,7 +369,7 @@ static void tm_report(void)
          "target copies %.1f, uploads %.1f (%.1f ms), texture decodes %.1f (%.1f ms), "
          "present %.1f ms\n",
          t->frames, wall, wall / f, t->in_ms / f, (t->read_ms + t->swap_ms) / f,
-         t->read_ms / f, t->swap_ms / f, t->gpu_frames ? t->gpu_ms / t->gpu_frames : 0.0,
+         t->read_ms / f, t->swap_ms / f, gpu,
          (double)t->draws / f, (double)t->skipped / f, (double)t->aliased / f,
          (double)t->clears / f, (double)t->switches / f,
          (double)t->syncs / f, (double)t->reads / f, (double)t->read_bytes / 1024.0 / f,
@@ -369,8 +386,11 @@ static void tm_report(void)
  * GL_TIME_ELAPSED query of its own (macOS moves GL_TIMESTAMP only between
  * command buffers), read back a few frames later, summed by what it drew
  * into and how; the frame's own query is off then, its GPU time the sum.
- * The queries cost time of their own: compare kinds, not totals. Draws of a quad (6 indices, 4 vertices, or 6 vertices)
- * are counted apart from meshes: the full-screen passes are among them. */
+ * The queries cost time of their own: compare kinds, not totals. On the
+ * Switch a readback's query stays open until the next submission, whatever
+ * the CPU does before it: listed, not summed. Draws of a quad (6 indices, 4
+ * vertices, or 6 vertices) are counted apart from meshes: the full-screen
+ * passes are among them. */
 #define TD_Q 8192               /* query pairs in flight; power of two */
 static GLuint   s_td_q[TD_Q][2];
 static uint8_t  s_td_cat[TD_Q];
@@ -436,8 +456,10 @@ static void td_collect(int report, uint32_t frames)
         if (!ready)
             break;
         glGetQueryObjectui64v(s_td_q[k][0], GL_QUERY_RESULT, &ns);
+        ns = TM_NS(ns);
         s_td[s_td_cat[k]].ms += (double)ns / 1e6;
-        s_tm.gpu_ms += (double)ns / 1e6;
+        if (!TM_WALL || strncmp(s_td[s_td_cat[k]].name, "readback", 8))
+            s_tm.gpu_ms += (double)ns / 1e6;
         s_td[s_td_cat[k]].n++;
         s_td_out++;
     }
