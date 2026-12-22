@@ -1090,11 +1090,31 @@ static void surface_swizzle_update(void)
 
 static void imm_settle(const Nv2aSurface *target);
 
+/* SET_COLOR_CLEAR_VALUE as A8R8G8B8. The register holds a pixel in the target's
+ * own format: D3D's Clear packs its colour to 5:6:5 or 5:5:5 before sending it
+ * (Nightfire's Driving.xbe, 0x00168D10), and xemu reads it by the surface
+ * format (pgraph_get_clear_color). */
+static uint32_t clear_argb(void)
+{
+    uint32_t v = s_gpu.clear_color;
+
+    switch (s_gpu.format & 0xF) {
+    case 0x1: case 0x2:                                     /* X1R5G5B5 */
+        return 0xFF000000u | d3d8_expand_channel((v >> 10) & 0x1F, 5) << 16
+             | d3d8_expand_channel((v >> 5) & 0x1F, 5) << 8 | d3d8_expand_channel(v & 0x1F, 5);
+    case 0x3:                                               /* R5G6B5 */
+        return 0xFF000000u | d3d8_expand_channel((v >> 11) & 0x1F, 5) << 16
+             | d3d8_expand_channel((v >> 5) & 0x3F, 6) << 8 | d3d8_expand_channel(v & 0x1F, 5);
+    default:
+        return v;
+    }
+}
+
 static void clear_surface(uint32_t param)
 {
     uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
     uint32_t bpp = surface_bpp();
-    uint32_t y, x;
+    uint32_t argb = clear_argb(), y, x;
 
     if (param & 0x1)
         s_gpu.clears_z++;
@@ -1109,7 +1129,7 @@ static void clear_surface(uint32_t param)
         current_surface(&surf);
         imm_settle(&surf);
         current_render_state(&rs);
-        s_backend->clear(&surf, &rs, param, s_gpu.clear_color,
+        s_backend->clear(&surf, &rs, param, argb,
                          s_gpu.zstencil_clear);
         s_gpu.clears++;
         if (!nv2a_backend_shadow())
@@ -1139,9 +1159,9 @@ static void clear_surface(uint32_t param)
         uint32_t sh = 1u << ((s_gpu.format >> 24) & 0xF);
         uint32_t x0 = s_gpu.clip_x, x1 = s_gpu.clip_x + s_gpu.clip_w;
         uint32_t y0 = s_gpu.clip_y, y1 = s_gpu.clip_y + s_gpu.clip_h;
-        uint16_t v16 = (uint16_t)(((s_gpu.clear_color >> 8) & 0xF800)
-                                | ((s_gpu.clear_color >> 5) & 0x07E0)
-                                | ((s_gpu.clear_color >> 3) & 0x001F));
+        uint16_t v16 = (uint16_t)(((argb >> 8) & 0xF800)
+                                | ((argb >> 5) & 0x07E0)
+                                | ((argb >> 3) & 0x001F));
         if ((s_gpu.clear_rect_set & 3) == 3) {
             x0 = s_gpu.clear_rect_h & 0xFFFF; x1 = (s_gpu.clear_rect_h >> 16) + 1;
             y0 = s_gpu.clear_rect_v & 0xFFFF; y1 = (s_gpu.clear_rect_v >> 16) + 1;
@@ -1152,7 +1172,7 @@ static void clear_surface(uint32_t param)
             for (x = x0; x < x1; x++) {
                 size_t i = swizzle_deposit(x, s_swz_mx) | swizzle_deposit(y, s_swz_my);
                 if (bpp == 4)
-                    ((uint32_t *)base)[i] = s_gpu.clear_color;
+                    ((uint32_t *)base)[i] = argb;
                 else if (bpp == 2)
                     ((uint16_t *)base)[i] = v16;
             }
@@ -1163,13 +1183,12 @@ static void clear_surface(uint32_t param)
         if (bpp == 4) {
             uint32_t *p = (uint32_t *)row + s_gpu.clip_x;
             for (x = 0; x < s_gpu.clip_w; x++)
-                p[x] = s_gpu.clear_color;
+                p[x] = argb;
         } else if (bpp == 2) {
-            /* The clear value is always given as A8R8G8B8; a 16-bit surface
-             * takes the same colour reduced to 5:6:5. */
-            uint16_t v = (uint16_t)(((s_gpu.clear_color >> 8) & 0xF800)
-                                  | ((s_gpu.clear_color >> 5) & 0x07E0)
-                                  | ((s_gpu.clear_color >> 3) & 0x001F));
+            /* 5:6:5, as every pixel written to a 16-bit surface. */
+            uint16_t v = (uint16_t)(((argb >> 8) & 0xF800)
+                                  | ((argb >> 5) & 0x07E0)
+                                  | ((argb >> 3) & 0x001F));
             uint16_t *p = (uint16_t *)row + s_gpu.clip_x;
             for (x = 0; x < s_gpu.clip_w; x++)
                 p[x] = v;
