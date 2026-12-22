@@ -501,11 +501,13 @@ static void td_collect(int report, uint32_t frames)
  *   vtex      a surface read as vertex data goes through guest memory
  *   rt16      a 16-bit surface read as a texture goes through guest memory
  *   ring      streaming buffers of 8 MB, not RING_BYTES
+ *   hash      a surface's memory hashed at every use, not once a sync
  * YUY2 and the other formats fast_decode does not list are decoded on the
  * CPU (nv2a_backend_decode_texture) in any case. */
 enum { SAFE_565 = 1, SAFE_UNSYNC = 2, SAFE_PBO = 4, SAFE_BGRA = 8, SAFE_VSH = 16,
        SAFE_RC = 32, SAFE_CLAMP = 64, SAFE_SEAMLESS = 128, SAFE_RELAYOUT = 256,
-       SAFE_POINTS = 512, SAFE_VTEX = 1024, SAFE_RT16 = 2048, SAFE_RING = 4096 };
+       SAFE_POINTS = 512, SAFE_VTEX = 1024, SAFE_RT16 = 2048, SAFE_RING = 4096,
+       SAFE_HASH = 8192 };
 
 static uint32_t safe(uint32_t what)
 {
@@ -515,7 +517,7 @@ static uint32_t safe(uint32_t what)
         { "clamp", SAFE_CLAMP }, { "seamless", SAFE_SEAMLESS },
         { "relayout", SAFE_RELAYOUT }, { "points", SAFE_POINTS },
         { "vtex", SAFE_VTEX }, { "rt16", SAFE_RT16 }, { "ring", SAFE_RING },
-        { "all", ~0u },
+        { "hash", SAFE_HASH }, { "all", ~0u },
     };
     static int read;
     static uint32_t on;
@@ -1475,6 +1477,7 @@ typedef struct {
     int fresh;                  /* created, not read in from guest memory yet */
     uint64_t mem_hash;          /* guest memory when last in step (resident_on) */
     int mem_known;
+    uint32_t in_step;           /* s_epoch it was last seen in step (rt_in_step) */
     int swz;                    /* guest memory holds it swizzled (rt_swz_copy) */
     uint32_t last_use;
     GLuint relay;               /* rt_relayout_gpu's target, same size and format */
@@ -1498,6 +1501,7 @@ static Ds  s_ds[MAX_DS];
 static Rt *s_cur_rt;
 static Ds *s_cur_ds;
 static uint32_t s_use;
+static uint32_t s_epoch = 1;    /* bumped at every sync, flip and write to guest memory */
 
 static void tex_invalidate_range(uint32_t va, uint32_t bytes);
 static int guest_range_ok(uint32_t va, uint32_t bytes);
@@ -1943,6 +1947,22 @@ static uint64_t rt_mem_hash(Rt *r)
     return h;
 }
 
+/* Whether guest memory is as it was when last in step with the surface.
+ * Looked at once between two syncs: the title may not write what a queued
+ * draw reads before it has seen the GPU pass that draw, which it does by a
+ * semaphore release (be_sync) or a flip. */
+static int rt_in_step(Rt *r)
+{
+    if (!r->mem_known)
+        return 0;
+    if (r->in_step != s_epoch || safe(SAFE_HASH)) {
+        if (rt_mem_hash(r) != r->mem_hash)
+            return 0;
+        r->in_step = s_epoch;
+    }
+    return 1;
+}
+
 /* RECOMP_GPUBE_WATCH=1 (POSIX hosts, a diagnostic; implies resident): every
  * surface's guest memory is kept unreadable and unwritable (mprotect, whole
  * pages inside it, in the contiguous window at 0x80000000, where D3D keeps
@@ -2223,6 +2243,7 @@ static void rt_complete_ex(Rt *r, int force)
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     }
     tex_invalidate_range(r->va, rt_bytes(r));
+    s_epoch++;
     if (resident_on()) {
         r->mem_hash = rt_mem_hash(r);
         r->mem_known = 1;
@@ -2493,7 +2514,7 @@ static int bind(const Nv2aSurface *s, const Nv2aRenderState *rs)
         if (nv2a_backend_shadow() ? r->fresh : r->frame != s_frame) {
             double t0;
             rt_complete(r);     /* memory first, should a copy be queued */
-            if (!resident_on() || !r->mem_known || rt_mem_hash(r) != r->mem_hash) {
+            if (!resident_on() || !rt_in_step(r)) {
                 t0 = texstat_now_ms();
                 watch_guard(r, 0);
                 rt_upload(r);
@@ -2949,14 +2970,12 @@ static int tex_range_ok(const Nv2aTexture *t)
  * (or, resident, one whose memory the CPU has not written since).
  * Any other view of a surface's memory -- Nightfire samples a linear 16-bit
  * one as a swizzled texture -- reads guest memory, as before. */
-static uint64_t rt_mem_hash(Rt *r);
-
 /* Resident, the surface holds the newest pixels whenever the CPU has not
  * written its memory since the two were last in step. */
 static int rt_newest(Rt *r)
 {
     return r->frame == s_frame
-        || (resident_on() && r->mem_known && rt_mem_hash(r) == r->mem_hash);
+        || (resident_on() && rt_in_step(r));
 }
 
 static int rt_samples_as(Rt *r, const Nv2aTexture *t)
@@ -2990,7 +3009,7 @@ static int rt_reads_relaid(Rt *r, const Nv2aTexture *t)
     if (!(r->bpp == 4 && (t->color == 0x06 || t->color == 0x12))
             && !(r->bpp == 2 && (t->color == 0x05 || t->color == 0x11)))
         return 0;
-    return r->frame == s_frame || (r->mem_known && rt_mem_hash(r) == r->mem_hash);
+    return r->frame == s_frame || rt_in_step(r);
 }
 
 /* A texture over a surface's memory: the surface itself when that reads the
@@ -5091,6 +5110,7 @@ static void be_flip(void)
      * may write it (image blits, a title clearing it by hand). */
     s_cur_rt = NULL;
     s_frame++;
+    s_epoch++;
     s_tm.frames++;
     for (i = 0; i < MAX_RT; i++)
         if (s_rt[i].tex)
@@ -5113,6 +5133,7 @@ static void be_flip(void)
 static void be_sync(void)
 {
     s_tm.syncs++;
+    s_epoch++;
     if (s_ready && !resident_on()) {
         rt_complete_all();
         gl_check("sync");
