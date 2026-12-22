@@ -32,6 +32,7 @@
 #include <string.h>
 #include <sys/iosupport.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "nightfire.h"
@@ -1036,6 +1037,10 @@ const char *nf_cache_dir(void)
 /* ── The two calls main.c makes ────────────────────────────────── */
 
 #define NF_HANDOFF_FILE "nightfire_handoff.txt"
+/* Its first line, NF_HANDOFF_TIME, is the wall clock when it was written: a
+ * file older than this was left by a handoff that did not reach its image.
+ * The image is up about 3 s after XLaunchNewImage. */
+#define NF_HANDOFF_MAX_S 30
 /* The title of our forwarder, which starts <folder>/nightfire.nro. */
 #define NF_FORWARDER_ID 0x01FF3030374E0000ull
 
@@ -1045,7 +1050,9 @@ void nf_platform_init(int argc, char **argv, char *exe_dir, size_t cap)
 {
     char handoff[300];
     struct stat st;
-    int handed;
+    FILE *f;
+    int handed = 0;
+    long long written = 0, now = 0;
     Result redirect_rc = 0;
 
     s_t0 = armGetSystemTick();
@@ -1071,7 +1078,16 @@ void nf_platform_init(int argc, char **argv, char *exe_dir, size_t cap)
     snprintf(exe_dir, cap, "%s", s_dir);
     mkdir(s_dir, 0755);
     snprintf(handoff, sizeof handoff, "%s/" NF_HANDOFF_FILE, s_dir);
-    handed = stat(handoff, &st) == 0;
+    if ((f = fopen(handoff, "r")) != NULL) {
+        now = (long long)time(NULL);
+        /* From -1: libnx reads the clock in whole seconds at each program's
+         * start, so the next image's time() can be up to 1 s behind. */
+        handed = fscanf(f, "NF_HANDOFF_TIME=%lld", &written) == 1 && written > 0
+            && now - written >= -1 && now - written <= NF_HANDOFF_MAX_S;
+        fclose(f);
+        if (!handed)
+            remove(handoff);
+    }
 
 #ifndef NIGHTFIRE_DRIVING
     /* A relaunch for the driving image (nf_platform_exec): the forwarder
@@ -1109,6 +1125,9 @@ void nf_platform_init(int argc, char **argv, char *exe_dir, size_t cap)
     if (redirect_rc)
         fprintf(stderr, "[HANDOFF] driving image named by the handoff file, not startable"
                         " (0x%X): normal boot\n", redirect_rc);
+    if (now && !handed && !redirect_rc)
+        fprintf(stderr, "[HANDOFF] handoff file dropped, written at %lld, now %lld"
+                        " (%d s at most): normal boot\n", written, now, NF_HANDOFF_MAX_S);
     atexit(nx_exit);
 
     if (!load_env_file("nightfire_env.txt"))
@@ -1213,6 +1232,7 @@ void nf_platform_exec(const char *prog)
     snprintf(handoff, sizeof handoff, "%s/" NF_HANDOFF_FILE, s_dir);
     if (!(f = fopen(handoff, "w")))
         return;
+    fprintf(f, "NF_HANDOFF_TIME=%lld\n", (long long)time(NULL));
     fprintf(f, "NF_HANDOFF_TARGET=%s\n", base ? base + 1 : prog);
     for (size_t i = 0; i < sizeof carry / sizeof carry[0]; i++)
         if (getenv(carry[i]))
