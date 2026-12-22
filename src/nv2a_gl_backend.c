@@ -3056,9 +3056,21 @@ static GLuint tex_from_surface(const Nv2aTexture *t)
     return 0;
 }
 
+static int tex_is(const TexE *c, const Nv2aTexture *t, uint32_t cube, uint32_t levels)
+{
+    return c->tex && c->off == t->offset && c->w == t->width && c->h == t->height
+        && c->pitch == tex_pitch(t) && c->color == t->color
+        && c->palette == t->palette && c->cube == cube && c->levels == levels;
+}
+
+/* Where each texture was found last, by 10 bits of a hash of its addresses:
+ * the cache is searched only when it is not there any more. */
+static uint16_t s_tex_at[1 << 10];
+
 static GLuint tex_get(const Nv2aTexture *t)
 {
-    TexE *e = NULL, *victim = &s_tex[0];
+    uint16_t *at = &s_tex_at[((t->offset ^ t->palette >> 6) * 2654435761u) >> 22];
+    TexE *e = &s_tex[*at], *victim = &s_tex[0];
     uint32_t i, stride = 0, cube = t->cube ? 1 : 0, levels = tex_levels(t);
     GLenum target;
     uint64_t h;
@@ -3078,16 +3090,18 @@ static GLuint tex_get(const Nv2aTexture *t)
         s_texstat_lookups++;
     if (cube && t->width != t->height)
         cube = 0;
-    for (i = 0; i < MAX_TEX; i++) {
-        TexE *c = &s_tex[i];
-        if (c->tex && c->off == t->offset && c->w == t->width && c->h == t->height
-                && c->pitch == tex_pitch(t) && c->color == t->color
-                && c->palette == t->palette && c->cube == cube && c->levels == levels) {
-            e = c;
-            break;
+    if (!tex_is(e, t, cube, levels)) {
+        e = NULL;
+        for (i = 0; i < MAX_TEX; i++) {
+            TexE *c = &s_tex[i];
+            if (tex_is(c, t, cube, levels)) {
+                e = c;
+                break;
+            }
+            if (!c->tex || c->last_use < victim->last_use)
+                victim = c;
         }
-        if (!c->tex || c->last_use < victim->last_use)
-            victim = c;
+        *at = (uint16_t)((e ? e : victim) - s_tex);
     }
     if (e && e->checked_frame == s_frame) {
         e->last_use = ++s_use;
