@@ -560,21 +560,13 @@ static uint32_t attr_elem_bytes(const VertexAttr *a)
     }
 }
 
-/* Read attribute `a` of vertex `index` as floats. Only the float and the
- * normalised-byte types appear in practice; anything else returns 0 so a
- * caller sees a degenerate vertex rather than reading past the array. */
-static int fetch_attr(const VertexAttr *a, uint32_t index, float out[4])
+/* Where element `index` of attribute `a` is, NULL if it cannot be read. */
+static const uint8_t *attr_at(const VertexAttr *a, uint32_t index)
 {
-    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
-    const uint8_t *p;
-    uint32_t i;
-
-    out[0] = out[1] = out[2] = 0.0f;
-    out[3] = 1.0f;
     /* A stride of 0 is one value for every vertex: the first element (xemu
      * does the same); it read as 0,0,0,1 here. */
     if (!a->size)
-        return 0;
+        return NULL;
     if (s_gpu.inline_active) {
         /* The batch arrived as INLINE_ARRAY, so `offset` is a byte offset into
          * the buffered payload rather than a guest address -- and 0 is a legal
@@ -582,17 +574,33 @@ static int fetch_attr(const VertexAttr *a, uint32_t index, float out[4])
          * branch. */
         size_t at = (size_t)a->offset + (size_t)index * a->stride;
         if (at + 4 > (size_t)s_gpu.inline_count * 4)
-            return 0;
-        p = (const uint8_t *)s_gpu.inline_buf + at;
+            return NULL;
+        return (const uint8_t *)s_gpu.inline_buf + at;
     } else {
         uint64_t at = (uint64_t)a->offset + (uint64_t)index * a->stride;
 
         if (!a->offset || !guest_span_ok(at, attr_elem_bytes(a)))
-            return 0;
-        p = mem + at;
+            return NULL;
+        return (const uint8_t *)xbox_GetMemoryOffset() + at;
     }
+}
 
-    switch (a->type) {
+#ifdef _MSC_VER
+#define ALWAYS_INLINE __forceinline
+#else
+#define ALWAYS_INLINE inline __attribute__((always_inline))
+#endif
+
+/* The element at p as floats, what it lacks left at 0,0,0,1. An unknown type
+ * returns 0 so a caller sees a degenerate vertex. Inlined whatever GCC makes
+ * of its size: with a constant type and size only that format is left. */
+static ALWAYS_INLINE int attr_read(const uint8_t *p, uint32_t type, uint32_t size, float out[4])
+{
+    uint32_t i;
+
+    out[0] = out[1] = out[2] = 0.0f;
+    out[3] = 1.0f;
+    switch (type) {
     case 0:                                  /* D3DCOLOR */
         /* A DWORD 0xAARRGGBB, so little-endian bytes are B,G,R,A -- not the
          * component order of every other format here. Returned as R,G,B,A so
@@ -603,20 +611,20 @@ static int fetch_attr(const VertexAttr *a, uint32_t index, float out[4])
         out[3] = (float)p[3] / 255.0f;
         return 1;
     case 2:                                  /* float */
-        for (i = 0; i < a->size && i < 4; i++)
+        for (i = 0; i < size && i < 4; i++)
             out[i] = ((const float *)p)[i];
         return 1;
     case 4:                                  /* unsigned byte, normalised */
-        for (i = 0; i < a->size && i < 4; i++)
+        for (i = 0; i < size && i < 4; i++)
             out[i] = (float)p[i] / 255.0f;
         return 1;
     /* The formats 3D geometry uses and screen-space quads never did. */
     case 1:                                  /* signed short, normalised */
-        for (i = 0; i < a->size && i < 4; i++)
+        for (i = 0; i < size && i < 4; i++)
             out[i] = (float)((const int16_t *)p)[i] / 32767.0f;
         return 1;
     case 5:                                  /* signed short, as is */
-        for (i = 0; i < a->size && i < 4; i++)
+        for (i = 0; i < size && i < 4; i++)
             out[i] = (float)((const int16_t *)p)[i];
         return 1;
     case 6: {                                /* packed 11:11:10 normal */
@@ -629,6 +637,18 @@ static int fetch_attr(const VertexAttr *a, uint32_t index, float out[4])
     default:
         return 0;
     }
+}
+
+/* Read attribute `a` of vertex `index` as floats. */
+static int fetch_attr(const VertexAttr *a, uint32_t index, float out[4])
+{
+    const uint8_t *p = attr_at(a, index);
+
+    if (p)
+        return attr_read(p, a->type, a->size, out);
+    out[0] = out[1] = out[2] = 0.0f;
+    out[3] = 1.0f;
+    return 0;
 }
 
 static uint32_t surface_bpp(void);
@@ -3685,26 +3705,52 @@ static int program_on_backend(void)
 }
 
 #define PB_SLOT_TABLE (NV_MAX_INDICES * 2)            /* power of two */
-static uint32_t s_pb_key[PB_SLOT_TABLE], s_pb_val[PB_SLOT_TABLE], s_pb_gen[PB_SLOT_TABLE];
+static struct { uint32_t gen, key, val; } s_pb_memo[PB_SLOT_TABLE];
 static uint32_t s_pb_cur;
 static uint32_t s_pb_slot[NV_MAX_INDICES];            /* position -> vertex */
+static uint32_t s_pb_idx[NV_MAX_INDICES];             /* vertex -> its index */
 static uint32_t s_pb_tri[NV_MAX_INDICES * 3];
 static float   *s_pb_in;
 static size_t   s_pb_in_cap;
 
-/* One vertex's inputs, packed as Nv2aProgramBatch.inputs wants them: what
- * transform_vertex hands nv2a_vsh_run, only the inputs the program reads. */
-static void program_fetch(uint32_t index, uint32_t mask, float *out)
+/* The inputs of n vertices, indices idx[] within lo .. hi, packed as
+ * Nv2aProgramBatch.inputs wants them: what transform_vertex hands
+ * nv2a_vsh_run, only the inputs the program reads. An attribute at a time: its
+ * address, bounds and format are the same for the whole batch. */
+static void program_fetch(const uint32_t *idx, uint32_t n, uint32_t lo, uint32_t hi,
+                          uint32_t mask, uint32_t stride, float *out)
 {
-    uint32_t a;
+    uint32_t a, j;
 
     for (a = 0; a < NV2A_VSH_INPUTS; a++) {
+        const VertexAttr *at = &s_gpu.attr[a];
+        const uint8_t *p;
         if (!((mask >> a) & 1))
             continue;
-        if (!s_gpu.attr[a].size && a < NV_VERTEX_ATTRS)
-            memcpy(out, s_gpu.imm_attr[a], 4 * sizeof(float));
-        else
-            fetch_attr(&s_gpu.attr[a], index, out);
+        /* Both ends readable, and closer than RAM and its window are: so is
+         * everything between. */
+        p = attr_at(at, hi) && (uint64_t)(hi - lo) * at->stride < XBOX_CONTIG_SIZE
+          ? attr_at(at, lo) : NULL;
+#define PB_RUN(type, size) \
+        for (j = 0; j < n; j++) \
+            attr_read(p + (size_t)(idx[j] - lo) * at->stride, type, size, out + (size_t)j * stride)
+        if (!at->size) {
+            for (j = 0; j < n; j++)
+                memcpy(out + (size_t)j * stride, s_gpu.imm_attr[a], 4 * sizeof(float));
+        } else if (!p) {
+            for (j = 0; j < n; j++)
+                fetch_attr(at, idx[j], out + (size_t)j * stride);
+        } else {
+            switch (at->type << 4 | at->size) {     /* the common formats, inlined */
+            case 0x04: PB_RUN(0, 4); break;
+            case 0x22: PB_RUN(2, 2); break;
+            case 0x23: PB_RUN(2, 3); break;
+            case 0x52: PB_RUN(5, 2); break;
+            case 0x61: PB_RUN(6, 1); break;
+            default:   PB_RUN(at->type, at->size); break;
+            }
+        }
+#undef PB_RUN
         out += 4;
     }
 }
@@ -3734,6 +3780,7 @@ static int draw_program_batch(void)
     static int near_z = -1;
     const uint32_t (*words)[4];
     uint32_t n = s_gpu.idx_count, len, mask, stride = 0, nv = 0, nt = 0, i;
+    uint32_t lo = ~0u, hi = 0;
     Nv2aProgramBatch pb;
     Nv2aSurface surf;
     Nv2aRenderState rs;
@@ -3754,39 +3801,44 @@ static int draw_program_batch(void)
     if (s_gpu.stream)
         mask &= ~(1u << s_gpu.stream);
     for (i = 0; i < NV2A_VSH_INPUTS; i++)
-        stride += (mask >> i) & 1;
+        stride += (mask >> i) & 1 ? 4 : 0;
 
-    /* Each vertex index once; s_pb_slot maps a position to its vertex. */
-    if (++s_pb_cur == 0) {
-        memset(s_pb_gen, 0, sizeof s_pb_gen);
-        s_pb_cur = 1;
-    }
-    if ((size_t)n * stride * 4 > s_pb_in_cap) {
-        size_t cap = (size_t)n * stride * 4 * 2;
+    if ((size_t)n * stride > s_pb_in_cap) {
+        size_t cap = (size_t)n * stride * 2;
         float *p = (float *)realloc(s_pb_in, cap * sizeof(float));
         if (!p)
             return 0;
         s_pb_in = p;
         s_pb_in_cap = cap;
     }
+    /* Each vertex index once; s_pb_slot maps a position to its vertex. Found
+     * by hash, or directly when the indices are close enough together. */
+    if (++s_pb_cur == 0) {
+        memset(s_pb_memo, 0, sizeof s_pb_memo);
+        s_pb_cur = 1;
+    }
     for (i = 0; i < n; i++) {
         uint32_t idx = s_gpu.idx[i];
-        uint32_t h = (idx * 2654435761u) & (PB_SLOT_TABLE - 1);
-        if (points) {                   /* no indices: each in its place */
-            program_fetch(idx, mask, s_pb_in + (size_t)nv++ * stride * 4);
-            continue;
-        }
-        while (s_pb_gen[h] == s_pb_cur && s_pb_key[h] != idx)
-            h = (h + 1) & (PB_SLOT_TABLE - 1);
-        if (s_pb_gen[h] != s_pb_cur) {
-            s_pb_gen[h] = s_pb_cur;
-            s_pb_key[h] = idx;
-            s_pb_val[h] = nv;
-            program_fetch(idx, mask, s_pb_in + (size_t)nv * stride * 4);
-            nv++;
-        }
-        s_pb_slot[i] = s_pb_val[h];
+        if (idx < lo) lo = idx;
+        if (idx > hi) hi = idx;
     }
+    for (i = 0; i < n && !points; i++) {
+        uint32_t idx = s_gpu.idx[i];
+        uint32_t h = hi - lo < PB_SLOT_TABLE ? idx - lo
+                                             : (idx * 2654435761u) & (PB_SLOT_TABLE - 1);
+        while (s_pb_memo[h].gen == s_pb_cur && s_pb_memo[h].key != idx)
+            h = (h + 1) & (PB_SLOT_TABLE - 1);
+        if (s_pb_memo[h].gen != s_pb_cur) {
+            s_pb_memo[h].gen = s_pb_cur;
+            s_pb_memo[h].key = idx;
+            s_pb_memo[h].val = nv;
+            s_pb_idx[nv++] = idx;
+        }
+        s_pb_slot[i] = s_pb_memo[h].val;
+    }
+    if (points)                         /* no indices: each in its place */
+        nv = n;
+    program_fetch(points ? s_gpu.idx : s_pb_idx, nv, lo, hi, mask, stride, s_pb_in);
 
     /* Triangles, in raster_batch_program's order. */
 #define PB_TRI(a, b, c) (s_pb_tri[nt++] = s_pb_slot[a], s_pb_tri[nt++] = s_pb_slot[b], \
