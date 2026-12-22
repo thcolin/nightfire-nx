@@ -1013,14 +1013,21 @@ static void prof_start(void)
 alignas(16) u8 __nx_exception_stack[0x4000];
 u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
 
-/* What is still in the RAM log, then one line, without stdio or the log's
- * lock: the thread that stopped may hold either. */
-static void log_last_words(const char *line)
+/* What is still in the RAM log, then the last lines, without stdio: the
+ * thread that stopped may hold a stream's lock. It may hold the log's too, so
+ * the wait for that one ends. Without it, lines the other threads add while
+ * the card is written are dropped. */
+static void log_last_words(const char *text)
 {
+    int got = 0;
     if (s_log_fd < 0)
         return;
+    for (int i = 0; i < 200 && !(got = mutexTryLock(&s_log_lock)); i++)
+        svcSleepThread(1000000ull);
     log_drain_locked();
-    log_write_all(line, strlen(line));
+    log_write_all(text, strlen(text));
+    if (got)
+        mutexUnlock(&s_log_lock);
 }
 
 void __real_abort(void);
@@ -1036,22 +1043,19 @@ void __wrap_abort(void)
 
 void __libnx_exception_handler(ThreadExceptionDump *ctx)
 {
-    char line[200];
-    snprintf(line, sizeof line, "[CRASH] exception %u at PC=0x%lx far=0x%lx lr=0x%lx"
-             " (nf_platform_init at %p)\n",
+    char text[600];
+    snprintf(text, sizeof text,
+             "[CRASH] exception %u at PC=0x%lx far=0x%lx (guest VA 0x%08X)\n"
+             "  lr=0x%lx sp=0x%lx (nf_platform_init at %p: subtract to get an"
+             " ELF address)\n"
+             "  Xbox regs: eax=0x%08X ecx=0x%08X edx=0x%08X esp=0x%08X\n"
+             "  Xbox regs: ebx=0x%08X esi=0x%08X edi=0x%08X\n",
              ctx->error_desc, (unsigned long)ctx->pc.x, (unsigned long)ctx->far.x,
-             (unsigned long)ctx->lr.x, (void *)nf_platform_init);
-    log_last_words(line);
-    fprintf(stderr, "[CRASH] exception %u at PC=0x%lx far=0x%lx (guest VA 0x%08X)\n",
-            ctx->error_desc, (unsigned long)ctx->pc.x, (unsigned long)ctx->far.x,
-            (uint32_t)(ctx->far.x - (uintptr_t)g_xbox_mem_offset));
-    fprintf(stderr, "  lr=0x%lx sp=0x%lx (nf_platform_init at %p: subtract to get an"
-                    " ELF address)\n", (unsigned long)ctx->lr.x, (unsigned long)ctx->sp.x,
-            (void *)nf_platform_init);
-    fprintf(stderr, "  Xbox regs: eax=0x%08X ecx=0x%08X edx=0x%08X esp=0x%08X\n",
-            g_eax, g_ecx, g_edx, g_esp);
-    fprintf(stderr, "  Xbox regs: ebx=0x%08X esi=0x%08X edi=0x%08X\n", g_ebx, g_esi, g_edi);
-    log_flush(0);
+             (uint32_t)(ctx->far.x - (uintptr_t)g_xbox_mem_offset),
+             (unsigned long)ctx->lr.x, (unsigned long)ctx->sp.x,
+             (void *)nf_platform_init,
+             g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi);
+    log_last_words(text);
     /* Back to the kernel as unhandled: Atmosphere then writes its crash
      * report (every thread, the module map) to /atmosphere/crash_reports. */
 }
