@@ -559,6 +559,36 @@ void sub_000D98D0(void)
     sub_000D98D0_gen();
 }
 
+/* EA's stream reader, sub_0014B520 (reader): the next chunk of a 'STRM' ring,
+ * or 0. A reader holds the bytes ready at +8 and the next chunk at +0xC, both
+ * read before the stream's lock is taken. The file thread (sub_0014AD20)
+ * stores +8, then +0xC, under that lock: between the two, the first chunk of
+ * a stream is read through a pointer nothing has set yet. Once +8 is seen,
+ * passing through the lock waits for +0xC. An empty reader is answered here:
+ * the title's code would read +8 again, without the lock. Both modes. */
+extern void sub_0014B520_gen(void);
+
+void sub_0014B520(void)
+{
+    uint32_t reader = MEM32(g_esp + 4);
+    uint32_t stream = reader ? MEM32(reader) : 0;
+
+    if (reader && MEM32(stream) == 0x4D525453u) {   /* 'STRM' */
+        if (!MEM32(reader + 8)) {
+            g_eax = 0;
+            g_esp += 4;
+            return;
+        }
+        PUSH32(g_esp, stream + 4);
+        PUSH32(g_esp, 0x0014B565u);
+        sub_0014A520();                             /* enter */
+        PUSH32(g_esp, 0x0014B573u);
+        sub_0014A530();                             /* leave */
+        g_esp += 4;
+    }
+    sub_0014B520_gen();
+}
+
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
     (void)xbox_va;
