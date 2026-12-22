@@ -766,10 +766,17 @@ static void nx_exit(void)
         threadClose(&s_log_thread);
         s_log_thread_up = 0;
     }
-    log_flush(0);
     /* Not exit's stdio cleanup: a paused thread may hold a stream's lock.
      * _exit still closes libnx's services (__appExit). */
     _exit(0);
+}
+
+/* libnx's __appExit calls it before the card is unmounted: every exit and
+ * _exit comes here, the watchdog's too (xbox_memory_layout.c). */
+void userAppExit(void);
+void userAppExit(void)
+{
+    log_flush(0);
 }
 
 /* ── Per-thread CPU use, and the sampling profiler ─────────────────
@@ -1240,6 +1247,8 @@ void nf_platform_exec(const char *prog)
     fclose(f);
 
     if (handoff_relaunch()) {
+        /* The system may end the process before nx_end_process flushes. */
+        log_flush(1);
         if (R_SUCCEEDED(rc = appletRestartProgram(NULL, 0))) {
             fprintf(stderr, "[HANDOFF] relaunch requested for %s\n", nro);
             nx_end_process();
