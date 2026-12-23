@@ -5,6 +5,7 @@
 #   <SD>/switch/nightfire/nightfire_driving.nro  Driving.xbe (started by the
 #                                                first for a driving mission)
 #   <SD>/switch/nightfire/nightfire_env.txt      KEY=VALUE settings
+#   <SD>/switch/nightfire/LICENSES.txt           licences of what is linked in
 #   <SD>/switch/nightfire/game/                  the extracted disc
 #   <SD>/switch/nightfire/nightfire_log.txt      written at run time
 #
@@ -47,6 +48,21 @@ ninja -C "$BUILD" -j"$JOBS" nightfire_nro nightfire_driving_nro
 DEST="$SD/switch/nightfire"
 mkdir -p "$DEST"
 cp "$BUILD/nightfire.nro" "$BUILD/nightfire_driving.nro" "$DEST/"
+# What the NROs are built from; SDL's licence is the head of its own header.
+{
+    echo "Linked from devkitPro: SDL2 (zlib, below), Mesa 20.1 and libdrm_nouveau"
+    echo "(MIT, https://docs.mesa3d.org/license.html), libnx (ISC,"
+    echo "https://github.com/switchbrew/libnx/blob/master/LICENSE.md), newlib and the"
+    echo "GCC runtime (https://sourceware.org/newlib/COPYING.NEWLIB, GPL-3.0 with the"
+    echo "runtime library exception)."
+    for f in LICENSE.nightfire-recomp xboxrecomp/LICENSE xboxrecomp/NOTICE \
+             xboxrecomp/LICENSES/LGPL-2.1.txt; do
+        printf '\n======== %s\n\n' "$f"
+        cat "$REPO/$f"
+    done
+    printf '\n======== SDL2\n\n'
+    sed '/\*\//q' "$DEVKITPRO/portlibs/switch/include/SDL2/SDL.h"
+} > "$DEST/LICENSES.txt"
 # The settings template, unless the card already has one (it may hold edits).
 [ -e "$DEST/nightfire_env.txt" ] || cp "$REPO/switch/nightfire_env.txt" "$DEST/"
 if [ "${STAGE_GAME:-0}" = "1" ]; then
