@@ -832,8 +832,12 @@ static const char s_glsl_full_main[] =
  * same CQ. */
 static int persp_color(void)
 {
-    const char *e = getenv("RECOMP_GPUBE_PERSP_COLOR");
-    return !(e && e[0] == '0');
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_GPUBE_PERSP_COLOR");
+        on = !(e && e[0] == '0');
+    }
+    return on;
 }
 
 static const char *cq_define(void)
