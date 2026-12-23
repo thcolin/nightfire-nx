@@ -150,6 +150,7 @@ typedef struct {
     const uint32_t (*program)[4];   /* from the start slot */
     uint32_t       length;          /* instructions, the last one final */
     const float  (*constants)[4];   /* c[0..191] */
+    uint32_t       constants_gen;   /* the same as last time: so are they */
     uint32_t       input_mask;      /* v<n> the program reads */
     /* Per vertex, one float4 per bit of input_mask, lowest input first:
      * vertex_count * popcount(input_mask) float4s. */

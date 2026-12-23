@@ -264,8 +264,8 @@ static void gl_check(const char *where)
 typedef struct {
     uint32_t frames, draws, clears, switches, syncs, forced, snapshots, dropped, vtx, skipped;
     uint32_t aliased;
-    uint32_t reads, uploads, decodes, wraps;
-    uint64_t read_bytes;
+    uint32_t reads, uploads, decodes, wraps, maps;
+    uint64_t read_bytes, map_bytes;
     double   read_ms, upload_ms, decode_ms, present_ms, swap_ms, in_ms, gpu_ms, wrap_ms;
     uint32_t gpu_frames;
 } Timing;
@@ -369,7 +369,7 @@ static void tm_report(void)
          "(%.0f KB, %.1f ms; %.1f at once for a texture, %.1f for vertices, %.1f dropped for a "
          "CPU write), "
          "target copies %.1f, uploads %.1f (%.1f ms), texture decodes %.1f (%.1f ms), "
-         "present %.1f ms, buffers orphaned %.1f (%.1f ms)\n",
+         "present %.1f ms, buffers orphaned %.1f (%.1f ms), mapped %.0f (%.0f KB)\n",
          t->frames, wall, wall / f, t->in_ms / f, (t->read_ms + t->swap_ms) / f,
          t->read_ms / f, t->swap_ms / f, gpu,
          (double)t->draws / f, (double)t->skipped / f, (double)t->aliased / f,
@@ -378,7 +378,8 @@ static void tm_report(void)
          t->read_ms / f, (double)t->forced / f, (double)t->vtx / f, (double)t->dropped / f,
          (double)t->snapshots / f,
          (double)t->uploads / f, t->upload_ms / f, (double)t->decodes / f,
-         t->decode_ms / f, t->present_ms / f, (double)t->wraps / f, t->wrap_ms / f);
+         t->decode_ms / f, t->present_ms / f, (double)t->wraps / f, t->wrap_ms / f,
+         (double)t->maps / f, (double)t->map_bytes / 1024.0 / f);
     memset(t, 0, sizeof *t);
     s_tm_t0 = now;
 }
@@ -502,12 +503,13 @@ static void td_collect(int report, uint32_t frames)
  *   rt16      a 16-bit surface read as a texture goes through guest memory
  *   ring      streaming buffers of 8 MB, not RING_BYTES
  *   hash      a surface's memory hashed at every use, not once a sync
+ *   map       a program draw's data put whole, with a map for each piece
  * YUY2 and the other formats fast_decode does not list are decoded on the
  * CPU (nv2a_backend_decode_texture) in any case. */
 enum { SAFE_565 = 1, SAFE_UNSYNC = 2, SAFE_PBO = 4, SAFE_BGRA = 8, SAFE_VSH = 16,
        SAFE_RC = 32, SAFE_CLAMP = 64, SAFE_SEAMLESS = 128, SAFE_RELAYOUT = 256,
        SAFE_POINTS = 512, SAFE_VTEX = 1024, SAFE_RT16 = 2048, SAFE_RING = 4096,
-       SAFE_HASH = 8192 };
+       SAFE_HASH = 8192, SAFE_MAP = 16384 };
 
 static uint32_t safe(uint32_t what)
 {
@@ -517,7 +519,7 @@ static uint32_t safe(uint32_t what)
         { "clamp", SAFE_CLAMP }, { "seamless", SAFE_SEAMLESS },
         { "relayout", SAFE_RELAYOUT }, { "points", SAFE_POINTS },
         { "vtex", SAFE_VTEX }, { "rt16", SAFE_RT16 }, { "ring", SAFE_RING },
-        { "hash", SAFE_HASH }, { "all", ~0u },
+        { "hash", SAFE_HASH }, { "map", SAFE_MAP }, { "all", ~0u },
     };
     static int read;
     static uint32_t on;
@@ -1391,8 +1393,9 @@ static void clip_dist(int on)
  * so many renamed copies of a buffer, and past that it waits for the GPU --
  * that wait was a fifth of this thread's time in the driving missions (D3D11
  * file, vb_put). Appending unsynchronised never touches what a queued draw
- * still reads, and the buffer is orphaned only when it is full. The vertices,
- * indices and uniform blocks each have one.
+ * still reads, and the buffer is orphaned only when it is full. The vertices
+ * and uniform blocks each have one; a program's draw has its own for all it
+ * sends (prog_put).
  *
  * No larger than 2 MB: up to there switch-mesa's nouveau takes the storage
  * from its suballocator (nouveau_mm_allocate, MM_MAX_ORDER 21), and orphaning
@@ -1409,27 +1412,40 @@ typedef struct {
 } Ring;
 
 static Ring s_vb = { GL_ARRAY_BUFFER, 0, 0, 0, 0 };
-static Ring s_ib = { GL_ELEMENT_ARRAY_BUFFER, 0, 0, 0, 0 };
 static Ring s_ub = { GL_UNIFORM_BUFFER, 0, 0, 0, 0 };
+static Ring s_db = { GL_ARRAY_BUFFER, 0, 0, 0, 0 };     /* draw_program's data, all of it */
 
-static int ring_put(Ring *r, const void *src, uint32_t bytes, uint32_t align, uint32_t *off)
+typedef struct { const void *src; uint32_t bytes, align, off; } Piece;
+
+/* Where n pieces go from pos on; returns the end of the last. */
+static uint32_t ring_lay(Piece *p, uint32_t n, uint32_t pos)
+{
+    uint32_t i;
+    for (i = 0; i < n; i++) {
+        p[i].off = (pos + p[i].align - 1) / p[i].align * p[i].align;
+        pos = p[i].off + p[i].bytes;
+    }
+    return pos;
+}
+
+/* Append n pieces with one map, all of them in the same storage. */
+static int ring_puts(Ring *r, Piece *p, uint32_t n)
 {
     GLbitfield acc = GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT;
-    uint32_t pos = (r->pos + align - 1) / align * align;
+    uint32_t i, j, step = safe(SAFE_MAP) ? 1 : n, end = ring_lay(p, n, r->pos);
     double t0 = 0;
-    void *p;
+    uint8_t *m;
 
     if (!r->buf)
         glGenBuffers(1, &r->buf);
     glBindBuffer(r->target, r->buf);
-    if (bytes > r->size) {
-        uint32_t least = safe(SAFE_RING) ? 8u << 20 : RING_BYTES;
-        r->size = bytes <= least ? least : bytes * 2;
-        glBufferData(r->target, r->size, NULL, GL_STREAM_DRAW);
-        pos = r->size;          /* new storage: map it as a fresh buffer */
-    }
-    if (pos + bytes > r->size) {
-        pos = 0;
+    if (end > r->size) {
+        end = ring_lay(p, n, 0);
+        if (end > r->size) {
+            uint32_t least = safe(SAFE_RING) ? 8u << 20 : RING_BYTES;
+            r->size = end <= least ? least : end * 2;
+            glBufferData(r->target, r->size, NULL, GL_STREAM_DRAW);
+        }
         acc = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
         r->gen++;
         s_tm.wraps++;
@@ -1437,22 +1453,51 @@ static int ring_put(Ring *r, const void *src, uint32_t bytes, uint32_t align, ui
         if (safe(SAFE_UNSYNC))      /* orphan the old storage, as the map would */
             glBufferData(r->target, r->size, NULL, GL_STREAM_DRAW);
     }
+    r->pos = end;
     if (safe(SAFE_UNSYNC)) {
-        glBufferSubData(r->target, pos, bytes, src);
-        *off = pos;
-        r->pos = pos + bytes;
+        for (i = 0; i < n; i++)
+            glBufferSubData(r->target, p[i].off, p[i].bytes, p[i].src);
         return 1;
     }
-    p = glMapBufferRange(r->target, pos, bytes, acc);
-    if (t0)
-        s_tm.wrap_ms += texstat_now_ms() - t0;
-    if (!p)
-        return 0;
-    memcpy(p, src, bytes);
-    glUnmapBuffer(r->target);
-    *off = pos;
-    r->pos = pos + bytes;
+    for (i = 0; i < n; i += step) {
+        const Piece *last = &p[i + step - 1];
+        m = (uint8_t *)glMapBufferRange(r->target, p[i].off,
+                                        last->off + last->bytes - p[i].off, acc);
+        s_tm.maps++;
+        if (t0)
+            s_tm.wrap_ms += texstat_now_ms() - t0;
+        if (!m)
+            return 0;
+        for (j = i; j < i + step; j++) {
+            memcpy(m + (p[j].off - p[i].off), p[j].src, p[j].bytes);
+            s_tm.map_bytes += p[j].bytes;
+        }
+        glUnmapBuffer(r->target);
+        t0 = 0;
+        acc = GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT;
+    }
     return 1;
+}
+
+static int ring_put(Ring *r, const void *src, uint32_t bytes, uint32_t align, uint32_t *off)
+{
+    Piece p = { src, bytes, align, 0 };
+    if (!ring_puts(r, &p, 1))
+        return 0;
+    *off = p.off;
+    return 1;
+}
+
+/* What each uniform block reads, so a draw binds only what moved. */
+static void ub_bind(GLuint binding, GLuint buf, uint32_t off, uint32_t bytes)
+{
+    static struct { GLuint buf; uint32_t off, bytes; } at[3];
+    if (at[binding].buf == buf && at[binding].off == off && at[binding].bytes == bytes)
+        return;
+    glBindBufferRange(GL_UNIFORM_BUFFER, binding, buf, off, bytes);
+    at[binding].buf = buf;
+    at[binding].off = off;
+    at[binding].bytes = bytes;
 }
 
 /* A uniform block's data, bound to `binding`. */
@@ -1461,7 +1506,7 @@ static int ub_put(GLuint binding, const void *data, uint32_t bytes)
     uint32_t off;
     if (!ring_put(&s_ub, data, bytes, (uint32_t)s_ub_align, &off))
         return 0;
-    glBindBufferRange(GL_UNIFORM_BUFFER, binding, s_ub.buf, off, bytes);
+    ub_bind(binding, s_ub.buf, off, bytes);
     return 1;
 }
 
@@ -3960,6 +4005,7 @@ static void rc_worker_start(void)
 }
 
 static void rc_check(RcProg *e, int wbuf, const Consts *k, const FullConsts *f);
+static int ub_draw(const Consts *k, const FullConsts *f);
 
 /* The general full pixel shader, made the first time one is needed: with
  * RECOMP_GPUBE_RC_SPECIAL=0, a setup whose own shader is not ready or did
@@ -4083,7 +4129,7 @@ static void rc_check(RcProg *e, int wbuf, const Consts *k, const FullConsts *f)
     kk.vp[0] = 2.0f / 64.0f;
     kk.vp[1] = 2.0f / 64.0f;
     kk.vp[2] = 1.0f / 16777215.0f;
-    if (!ring_put(&s_vb, v, sizeof v, 16, &off) || !ub_put(UB_C, &kk, sizeof kk))
+    if (!ring_put(&s_vb, v, sizeof v, 16, &off) || !ub_draw(&kk, f))
         return;
     attr(0, 3, GL_FLOAT, GL_FALSE, stride, off + offsetof(Nv2aVertexFull, x));
     attr(1, 1, GL_FLOAT, GL_FALSE, stride, off + offsetof(Nv2aVertexFull, rhw));
@@ -4237,46 +4283,17 @@ static int resolve_alias(const Nv2aBatch *b)
     return 0;
 }
 
-/* UP: a vertex program's constants (draw_program). */
-typedef struct {
-    float c[NV2A_VSH_CONSTANTS][4];
-    float pa[4];                /* aa_sx, aa_sy, near z, clip at near z */
-    float pf[4];                /* fog enable, mode, param 0, param 1 */
-    float cf[4];                /* oFog before the program writes it (carry_fog) */
-    float pt[4];                /* points: size (< 0 oPts), sprite */
-    float ps[4][4];             /* a sprite's far corner, per stage */
-    uint32_t sf[4];             /* rt_stream: first pixel, width, masks (0 linear) */
-} ProgConsts;
-static ProgConsts s_prog_last;
-static uint32_t s_prog_off, s_prog_gen;
-static int s_prog_last_ok;
-
-/* A draw's uniform blocks: UC, UF and, for a vertex program, UP. A block put
- * after another can orphan the buffer that one is in (ring_put): the draw
- * would then read the new storage, so all go up again. The vertex program
- * constants go up only when they changed, and while the copy that went up
- * last is still in the buffer. */
-static int ub_draw(const Consts *k, const FullConsts *f, const ProgConsts *pc)
+/* UF and UC, of a draw whose vertices are not a program's. One put after the
+ * other can orphan the buffer that one is in (ring_put): the draw would then
+ * read the new storage, so both go up again. */
+static int ub_draw(const Consts *k, const FullConsts *f)
 {
-    int pass;
-    for (pass = 0; pass < 2; pass++) {
-        uint32_t gen = s_ub.gen;
-        if (pc && (!s_prog_last_ok || s_prog_gen != s_ub.gen
-                   || memcmp(pc, &s_prog_last, sizeof *pc))) {
-            if (!ring_put(&s_ub, pc, sizeof *pc, (uint32_t)s_ub_align, &s_prog_off))
-                return 0;
-            s_prog_last = *pc;
-            s_prog_gen = s_ub.gen;
-            s_prog_last_ok = 1;
-        }
-        if (!ub_put(UB_C, k, sizeof *k) || (f && !ub_put(UB_F, f, sizeof *f)))
+    uint32_t gen;
+    do {
+        gen = s_ub.gen;
+        if (!ub_put(UB_C, k, sizeof *k) || !ub_put(UB_F, f, sizeof *f))
             return 0;
-        if (pc)
-            glBindBufferRange(GL_UNIFORM_BUFFER, UB_P, s_ub.buf, s_prog_off, sizeof *pc);
-        if (s_ub.gen == gen || pass)
-            return 1;
-        s_prog_last_ok = 0;
-    }
+    } while (s_ub.gen != gen);
     return 1;
 }
 
@@ -4294,10 +4311,8 @@ static void draw_full(const Nv2aBatch *b)
     full_consts(b, &f);
     fill_vp_alpha(&k, rs);
     wbuf_fill(&k, rs, b);
-    if (!ub_put(UB_F, &f, sizeof f))
-        return;
     fs = rc_fs(&f, &k, wbuf_on(rs) ? 1 : 0);   /* before the arrays: rc_check sets its own */
-    if (!ub_draw(&k, &f, NULL))
+    if (!ub_draw(&k, &f))
         return;
     if (!ring_put(&s_vb, b->full, b->count * (uint32_t)sizeof(Nv2aVertexFull), 16, &off))
         return;
@@ -4700,6 +4715,86 @@ static Rt *rt_stream(uint32_t va, uint32_t count)
     return r;
 }
 
+/* UP, after the program's constants. */
+typedef struct {
+    float pa[4];                /* aa_sx, aa_sy, near z, clip at near z */
+    float pf[4];                /* fog enable, mode, param 0, param 1 */
+    float cf[4];                /* oFog before the program writes it (carry_fog) */
+    float pt[4];                /* points: size (< 0 oPts), sprite */
+    float ps[4][4];             /* a sprite's far corner, per stage */
+    uint32_t sf[4];             /* rt_stream: first pixel, width, masks (0 linear) */
+} ProgConsts;
+#define UP_C (NV2A_VSH_CONSTANTS * 16u)
+
+/* A program draw's data, in one put: the vertices, the indices and, of the
+ * uniform blocks, those that changed since the last such draw or whose copy
+ * went with the buffer's old storage. Most draws of a level change the
+ * program's constants alone. */
+static int prog_put(const Nv2aProgramBatch *pb, uint32_t vbytes, const Consts *k,
+                    const FullConsts *f, const ProgConsts *pc, uint32_t *voff, uint32_t *ioff)
+{
+    static struct { uint32_t off, gen; } at[3];     /* by binding; gen 0: none */
+    static Consts lk;
+    static FullConsts lf;
+    static ProgConsts lpc;
+    static uint32_t lcg;
+    const uint32_t ua = (uint32_t)s_ub_align;
+    uint32_t gen, i;
+    int first = 1;
+
+    if (safe(SAFE_MAP) || memcmp(k, &lk, sizeof lk)) {
+        at[UB_C].gen = 0;
+        lk = *k;
+    }
+    if (safe(SAFE_MAP) || memcmp(f, &lf, sizeof lf)) {
+        at[UB_F].gen = 0;
+        lf = *f;
+    }
+    if (safe(SAFE_MAP) || pb->constants_gen != lcg || memcmp(pc, &lpc, sizeof lpc)) {
+        at[UB_P].gen = 0;
+        lcg = pb->constants_gen;
+        lpc = *pc;
+    }
+    /* Again if the put orphaned the storage a block left out is in. */
+    do {
+        Piece p[6];
+        uint32_t n = 0, of[3];
+        gen = s_db.gen;
+        if (first && vbytes)
+            p[n++] = (Piece){ pb->inputs, vbytes, 16, 0 };
+        if (first && !pb->points)
+            p[n++] = (Piece){ pb->indices, pb->index_count * 4u, 16, 0 };
+        for (i = 0; i < 3; i++) {
+            of[i] = n;
+            if (at[i].gen && at[i].gen == gen)
+                continue;
+            if (i == UB_P) {
+                p[n++] = (Piece){ pb->constants, UP_C, ua, 0 };
+                p[n++] = (Piece){ pc, sizeof *pc, 16, 0 };
+            } else {
+                p[n++] = i == UB_C ? (Piece){ k, sizeof *k, ua, 0 }
+                                   : (Piece){ f, sizeof *f, ua, 0 };
+            }
+        }
+        if (n && !ring_puts(&s_db, p, n))
+            return 0;
+        for (i = 0; i < 3; i++)
+            if (!at[i].gen || at[i].gen != gen) {
+                at[i].off = p[of[i]].off;
+                at[i].gen = s_db.gen;
+            }
+        if (first && vbytes)
+            *voff = p[0].off;
+        if (first && !pb->points)
+            *ioff = p[vbytes ? 1 : 0].off;
+        first = 0;
+    } while (s_db.gen != gen);
+    ub_bind(UB_C, s_db.buf, at[UB_C].off, sizeof *k);
+    ub_bind(UB_F, s_db.buf, at[UB_F].off, sizeof *f);
+    ub_bind(UB_P, s_db.buf, at[UB_P].off, UP_C + sizeof *pc);
+    return 1;
+}
+
 static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
 {
     const Nv2aProgramBatch *pb = b->program;
@@ -4707,7 +4802,8 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
     FullConsts f;
     Consts k;
     ProgConsts pc;
-    uint32_t voff = 0, ioff = 0, vbytes, i, n = 0, mask = 0;
+    static GLuint elt;
+    uint32_t voff = 0, ioff = 0, i, n = 0, mask = 0;
     GLuint fs;
     Prog *p;
     Rt *src = NULL;
@@ -4724,11 +4820,8 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
     full_consts(b, &f);
     fill_vp_alpha(&k, rs);
     wbuf_fill(&k, rs, b);
-    if (!ub_put(UB_F, &f, sizeof f))
-        return;
     fs = rc_fs(&f, &k, wbuf_on(rs) ? 2 : 0);   /* before the arrays: rc_check sets its own */
 
-    memcpy(pc.c, pb->constants, sizeof pc.c);
     pc.pa[0] = pb->aa_sx;
     pc.pa[1] = pb->aa_sy;
     pc.pa[2] = pb->near_z;
@@ -4759,14 +4852,10 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
             xbox_swizzle_masks(src->w, src->h, &pc.sf[2], &pc.sf[3]);
         tex_bind(UNIT_STREAM, GL_TEXTURE_2D, src->tex);
     }
-    if (!ub_draw(&k, &f, &pc))
+    if (!prog_put(pb, pb->vertex_count * (uint32_t)p->stride, &k, &f, &pc, &voff, &ioff))
         return;
-
-    vbytes = pb->vertex_count * (uint32_t)p->stride;
-    if (vbytes && !ring_put(&s_vb, pb->inputs, vbytes, 16, &voff))
-        return;
-    if (!pb->points && !ring_put(&s_ib, pb->indices, pb->index_count * 4u, 16, &ioff))
-        return;
+    if (elt != s_db.buf)
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, elt = s_db.buf);
     for (i = 0; i < NV2A_VSH_INPUTS; i++)
         if ((pb->input_mask >> i) & 1) {
             attr(i, 4, GL_FLOAT, GL_FALSE, p->stride, voff + 16 * n++);

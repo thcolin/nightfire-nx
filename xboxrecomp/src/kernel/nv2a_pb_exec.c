@@ -3899,6 +3899,7 @@ static int draw_program_batch(void)
     pb.program = words;
     pb.length = len;
     pb.constants = nv2a_vsh_constants();
+    pb.constants_gen = nv2a_vsh_constants_gen();
     pb.input_mask = mask;
     pb.inputs = s_pb_in;
     pb.vertex_count = nv;

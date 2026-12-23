@@ -78,5 +78,7 @@ uint32_t nv2a_vsh_program(const uint32_t (**words)[4]);
 uint32_t nv2a_vsh_input_mask(void);
 /* c[0..NV2A_VSH_CONSTANTS-1] as they stand. */
 const float (*nv2a_vsh_constants(void))[4];
+/* Changes whenever one of them does. */
+uint32_t nv2a_vsh_constants_gen(void);
 
 #endif
