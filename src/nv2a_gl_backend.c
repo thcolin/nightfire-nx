@@ -184,7 +184,7 @@ extern ptrdiff_t g_xbox_mem_offset;
     X(glProgramBinary, PFNGLPROGRAMBINARYPROC) \
     X(glGetProgramBinary, PFNGLGETPROGRAMBINARYPROC) \
     X(glDrawArrays, PFNGLDRAWARRAYSPROC) \
-    X(glDrawElements, PFNGLDRAWELEMENTSPROC) \
+    X(glDrawElementsBaseVertex, PFNGLDRAWELEMENTSBASEVERTEXPROC) \
     X(glDrawArraysInstanced, PFNGLDRAWARRAYSINSTANCEDPROC) \
     X(glVertexAttribDivisor, PFNGLVERTEXATTRIBDIVISORPROC) \
     X(glGenQueries, PFNGLGENQUERIESPROC) \
@@ -504,12 +504,13 @@ static void td_collect(int report, uint32_t frames)
  *   ring      streaming buffers of 8 MB, not RING_BYTES
  *   hash      a surface's memory hashed at every use, not once a sync
  *   map       a program draw's data put whole, with a map for each piece
+ *   format    a program draw's vertex arrays pointed at its vertices each time
  * YUY2 and the other formats fast_decode does not list are decoded on the
  * CPU (nv2a_backend_decode_texture) in any case. */
 enum { SAFE_565 = 1, SAFE_UNSYNC = 2, SAFE_PBO = 4, SAFE_BGRA = 8, SAFE_VSH = 16,
        SAFE_RC = 32, SAFE_CLAMP = 64, SAFE_SEAMLESS = 128, SAFE_RELAYOUT = 256,
        SAFE_POINTS = 512, SAFE_VTEX = 1024, SAFE_RT16 = 2048, SAFE_RING = 4096,
-       SAFE_HASH = 8192, SAFE_MAP = 16384 };
+       SAFE_HASH = 8192, SAFE_MAP = 16384, SAFE_FORMAT = 32768 };
 
 static uint32_t safe(uint32_t what)
 {
@@ -519,7 +520,8 @@ static uint32_t safe(uint32_t what)
         { "clamp", SAFE_CLAMP }, { "seamless", SAFE_SEAMLESS },
         { "relayout", SAFE_RELAYOUT }, { "points", SAFE_POINTS },
         { "vtex", SAFE_VTEX }, { "rt16", SAFE_RT16 }, { "ring", SAFE_RING },
-        { "hash", SAFE_HASH }, { "map", SAFE_MAP }, { "all", ~0u },
+        { "hash", SAFE_HASH }, { "map", SAFE_MAP }, { "format", SAFE_FORMAT },
+        { "all", ~0u },
     };
     static int read;
     static uint32_t on;
@@ -1369,8 +1371,13 @@ static void attr_mask(uint32_t m)
     s_attr_on = m;
 }
 
+/* The inputs whose arrays start at 0 of s_db (draw_program), 0 when another
+ * draw has pointed them elsewhere. */
+static uint32_t s_attr_prog;
+
 static void attr(GLuint loc, GLint n, GLenum type, GLboolean norm, GLsizei stride, uint32_t off)
 {
+    s_attr_prog = 0;
     glVertexAttribPointer(loc, n, type, norm, stride, (const void *)(uintptr_t)off);
 }
 
@@ -4761,7 +4768,7 @@ static int prog_put(const Nv2aProgramBatch *pb, uint32_t vbytes, const Consts *k
         uint32_t n = 0, of[3];
         gen = s_db.gen;
         if (first && vbytes)
-            p[n++] = (Piece){ pb->inputs, vbytes, 16, 0 };
+            p[n++] = (Piece){ pb->inputs, vbytes, vbytes / pb->vertex_count, 0 };
         if (first && !pb->points)
             p[n++] = (Piece){ pb->indices, pb->index_count * 4u, 16, 0 };
         for (i = 0; i < 3; i++) {
@@ -4803,7 +4810,7 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
     Consts k;
     ProgConsts pc;
     static GLuint elt;
-    uint32_t voff = 0, ioff = 0, i, n = 0, mask = 0;
+    uint32_t voff = 0, ioff = 0, base = 0, i, n = 0, mask = pb->input_mask;
     GLuint fs;
     Prog *p;
     Rt *src = NULL;
@@ -4856,11 +4863,18 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
         return;
     if (elt != s_db.buf)
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, elt = s_db.buf);
-    for (i = 0; i < NV2A_VSH_INPUTS; i++)
-        if ((pb->input_mask >> i) & 1) {
-            attr(i, 4, GL_FLOAT, GL_FALSE, p->stride, voff + 16 * n++);
-            mask |= 1u << i;
-        }
+    /* The vertices start at a multiple of their stride: with the first one's
+     * number in the draw, the arrays stay as they are from draw to draw. */
+    if (!pb->points && !safe(SAFE_FORMAT)) {
+        base = p->stride ? voff / (uint32_t)p->stride : 0;
+        voff = 0;
+    }
+    if (voff || mask != s_attr_prog) {
+        for (i = 0; i < NV2A_VSH_INPUTS; i++)
+            if ((mask >> i) & 1)
+                attr(i, 4, GL_FLOAT, GL_FALSE, p->stride, voff + 16 * n++);
+        s_attr_prog = voff ? 0 : mask;
+    }
     attr_mask(mask);
 
     use_stages(p->vs, fs);
@@ -4878,8 +4892,8 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
                 glVertexAttribDivisor(i, 0);
         tex_bind(UNIT_STREAM, GL_TEXTURE_2D, 0);    /* drawn into again later */
     } else {
-        glDrawElements(GL_TRIANGLES, (GLsizei)pb->index_count, GL_UNSIGNED_INT,
-                       (const void *)(uintptr_t)ioff);
+        glDrawElementsBaseVertex(GL_TRIANGLES, (GLsizei)pb->index_count, GL_UNSIGNED_INT,
+                                 (const void *)(uintptr_t)ioff, (GLint)base);
     }
     td_end();
     s_cur_rt->dirty = s_cur_rt->drawn = 1;
