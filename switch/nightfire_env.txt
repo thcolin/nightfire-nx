@@ -41,6 +41,14 @@ RECOMP_LANGUAGE=4
 # 0: no HD rumble.
 #RECOMP_RUMBLE=0
 
+# 0: no frame counter at start (the Minus menu shows and hides it).
+#RECOMP_FPS_OVERLAY=0
+
+# How the port goes from one of the disc's two programs to the other.
+# relaunch: restart the application, for a HOME-menu forwarder whose title ID
+# is not 01FF3030374E0000 (that one restarts by itself).
+#NF_HANDOFF=relaunch
+
 # 0: SDL's audio thread stays at the time-sliced priority 59.
 #RECOMP_NX_AUDIO_PRIO=0
 # 0: the main thread stays at the loader's priority (0x2C), not time-sliced.
@@ -85,8 +93,8 @@ RECOMP_LANGUAGE=4
 # window (1) is only the default with RECOMP_GPU_BACKEND=0.
 #RECOMP_FB_WINDOW=0
 
-# Mesa's own shader cache (a program takes 4 to 5 s to compile on the
-# console; cached, the next start reads it back).
+# Mesa's own shader cache. switch-mesa 20.1 leaves it empty for now, as the
+# program cache above: shaders are compiled again at each start.
 MESA_SHADER_CACHE_DIR=/switch/nightfire/cache
 MESA_GLSL_CACHE_DISABLE=false
 # GL back end, defaults in brackets: RECOMP_GPUBE_AA=1|2 [1: AA surfaces at

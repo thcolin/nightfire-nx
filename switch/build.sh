@@ -10,10 +10,10 @@
 #   <SD>/switch/nightfire/nightfire_log.txt      written at run time
 #
 # Needs devkitA64, libnx, switch-sdl2 and switch-mesa (libEGL, libglapi,
-# libdrm_nouveau). On macOS, through the local devkitpro-mesa-rust image:
+# libdrm_nouveau), all in devkitPro's own image:
 #
-#   docker run --rm -u $(id -u):$(id -g) -e HOME=/tmp -v $PWD:$PWD -w $PWD \
-#       devkitpro-mesa-rust bash switch/build.sh
+#   docker run --rm -u $(id -u):$(id -g) -e HOME=/tmp -v ${PWD}:${PWD} -w ${PWD} \
+#       devkitpro/devkita64 bash switch/build.sh
 #
 # Environment:
 #   DEVKITPRO    default /opt/devkitpro
@@ -55,7 +55,7 @@ cp "$BUILD/nightfire.nro" "$BUILD/nightfire_driving.nro" "$DEST/"
     echo "https://github.com/switchbrew/libnx/blob/master/LICENSE.md), newlib and the"
     echo "GCC runtime (https://sourceware.org/newlib/COPYING.NEWLIB, GPL-3.0 with the"
     echo "runtime library exception)."
-    for f in LICENSE.nightfire-recomp xboxrecomp/LICENSE xboxrecomp/NOTICE \
+    for f in LICENSE LICENSE.nightfire-recomp xboxrecomp/LICENSE xboxrecomp/NOTICE \
              xboxrecomp/LICENSES/LGPL-2.1.txt; do
         printf '\n======== %s\n\n' "$f"
         cat "$REPO/$f"
@@ -75,4 +75,4 @@ for n in nightfire nightfire_driving; do
     echo "  $n.nro $(wc -c < "$DEST/$n.nro" | tr -d ' ') bytes"
 done
 echo "  copy $DEST to the card (game/ too: STAGE_GAME=1 or by hand) and start"
-echo "  nightfire.nro from hbmenu through a game (hold R) for full memory."
+echo "  nightfire.nro from a HOME-menu forwarder (README.md, Install)."
