@@ -51,9 +51,10 @@ void nv2a_vsh_set_cxt_write(uint32_t enable);         /* _CXT_WRITE_EN      */
  * transform this batch" rather than drawing garbage. */
 int  nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
 /* The value oFog starts from in every run (the hardware's fog carry-over:
- * what the program wrote there for the last draw's carried attributes). */
-void nv2a_vsh_set_carry_fog(const float fog[4]);
+ * what the program wrote there for the last draw's carried attributes), and
+ * that run: only the instructions oFog depends on. */
 const float *nv2a_vsh_carry_fog(void);
+void nv2a_vsh_run_carry(const float in[NV2A_VSH_INPUTS][4]);
 /* Decode the loaded program for nv2a_vsh_run, if it changed. Call it on the
  * thread that loads programs before running vertices on several threads. */
 void nv2a_vsh_prepare(void);

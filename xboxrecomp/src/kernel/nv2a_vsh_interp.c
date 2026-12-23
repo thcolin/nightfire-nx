@@ -39,11 +39,6 @@
  * carry_after_draw, as xemu's carryover). (0,0,0,1) at reset. */
 static float s_carry_fog[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 
-void nv2a_vsh_set_carry_fog(const float fog[4])
-{
-    memcpy(s_carry_fog, fog, sizeof s_carry_fog);
-}
-
 const float *nv2a_vsh_carry_fog(void)
 {
     return s_carry_fog;
@@ -89,10 +84,11 @@ void nv2a_vsh_set_load_slot(uint32_t slot)
 
 void nv2a_vsh_program_word(uint32_t word)
 {
-    s_cxt_writer = -1;
-    s_dec_valid = 0;
-    if (s_load_slot < NV2A_VSH_SLOTS)
+    if (s_load_slot < NV2A_VSH_SLOTS && s_program[s_load_slot][s_load_word] != word) {
         s_program[s_load_slot][s_load_word] = word;
+        s_cxt_writer = -1;
+        s_dec_valid = 0;
+    }
     if (++s_load_word == 4) {
         s_load_word = 0;
         s_load_slot++;
@@ -101,6 +97,8 @@ void nv2a_vsh_program_word(uint32_t word)
 
 void nv2a_vsh_set_start_slot(uint32_t slot)
 {
+    if (slot == s_start_slot)
+        return;
     s_start_slot = slot;
     s_cxt_writer = -1;
     s_dec_valid = 0;
@@ -255,33 +253,6 @@ void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word)
 {
     if (index < NV2A_VSH_CONSTANTS && comp < 4)
         const_put(index, comp, word);
-}
-
-uint32_t nv2a_vsh_program(const uint32_t (**words)[4])
-{
-    uint32_t s;
-
-    *words = (const uint32_t (*)[4])s_program[s_start_slot < NV2A_VSH_SLOTS ? s_start_slot : 0];
-    for (s = s_start_slot; s < NV2A_VSH_SLOTS; s++)
-        if (field(s_program[s], 3, 0, 1))
-            return s - s_start_slot + 1;
-    return 0;
-}
-
-/* A, B and C share one input index (dword 1); any of them with mux 2 reads it. */
-uint32_t nv2a_vsh_input_mask(void)
-{
-    uint32_t s, mask = 0;
-
-    for (s = s_start_slot; s < NV2A_VSH_SLOTS; s++) {
-        const uint32_t *ins = s_program[s];
-        if (field(ins, 2, 26, 2) == 2 || field(ins, 2, 11, 2) == 2
-                || field(ins, 3, 28, 2) == 2)
-            mask |= 1u << field(ins, 1, 9, 4);
-        if (field(ins, 3, 0, 1))
-            break;
-    }
-    return mask;
 }
 
 const float (*nv2a_vsh_constants(void))[4]
@@ -462,7 +433,7 @@ static int vsh_run_ref(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
     memset(temp, 0, sizeof temp);
     memset(&opos, 0, sizeof opos);
     memset(outregs, 0, sizeof outregs);
-    memcpy(outregs[5], s_carry_fog, sizeof outregs[5]);    /* nv2a_vsh_set_carry_fog */
+    memcpy(outregs[5], s_carry_fog, sizeof outregs[5]);    /* nv2a_vsh_run_carry */
     outregs[3][3] = outregs[4][3] = 1.0f;      /* colours default opaque */
     /* Unwritten texture coordinates are (0,0,0,1), as xemu initialises them:
      * a projective stage divides by q, and q = 0 would put every texel of an
@@ -559,8 +530,10 @@ typedef struct {
 } VshIns;
 
 static VshIns   s_dec[NV2A_VSH_SLOTS];
-static uint32_t s_dec_n;
+static uint32_t s_dec_n, s_dec_inputs;    /* and the inputs it reads */
 static int      s_dec_final;              /* the program has a final instruction */
+static VshIns   s_fog[NV2A_VSH_SLOTS];    /* those of s_dec oFog depends on */
+static uint32_t s_fog_n;
 
 static void dec_src(const uint32_t *ins, int which, VshSrc *d)
 {
@@ -592,6 +565,42 @@ static void dec_src(const uint32_t *ins, int which, VshSrc *d)
     }
 }
 
+/* s_fog: from the last instruction back, the ones that write a component
+ * still wanted, which want their own sources in turn. An instruction kept is
+ * kept whole. */
+static void fog_slice(void)
+{
+    uint32_t want[13] = { 0 }, fog = 0xF, a0 = 0, k, i, n = NV2A_VSH_SLOTS;
+
+    for (k = s_dec_n; k-- > 0;) {
+        const VshIns *d = &s_dec[k];
+        uint32_t ilu_dst = d->mac ? 1u : d->tdst, hit = 0;
+        uint32_t *m = d->mac && d->mac != 13 && d->tdst < 13 ? &want[d->tdst] : NULL;
+        uint32_t *l = d->ilu && ilu_dst < 13 ? &want[ilu_dst] : NULL;
+        uint32_t *o = d->o_const ? NULL : d->oaddr == 0 ? &want[12]
+                    : d->oaddr == 5 ? &fog : NULL;
+
+        if (m) hit |= *m & d->mac_mask;
+        if (l) hit |= *l & d->ilu_mask;
+        if (o) hit |= *o & d->omask;
+        if (d->mac == 13) hit |= a0;
+        if (!hit)
+            continue;
+        if (m) *m &= ~(uint32_t)d->mac_mask;
+        if (l) *l &= ~(uint32_t)d->ilu_mask;
+        if (o) *o &= ~(uint32_t)d->omask;
+        if (d->mac == 13) a0 = 0;
+        for (i = 0; i < 3; i++)
+            if (d->src[i].kind == 1)
+                want[d->src[i].idx] |= 8u >> d->src[i].sw[0] | 8u >> d->src[i].sw[1]
+                                     | 8u >> d->src[i].sw[2] | 8u >> d->src[i].sw[3];
+        a0 |= d->rel;
+        s_fog[--n] = *d;
+    }
+    s_fog_n = NV2A_VSH_SLOTS - n;
+    memmove(s_fog, s_fog + n, s_fog_n * sizeof s_fog[0]);
+}
+
 void nv2a_vsh_prepare(void)
 {
     uint32_t s, n = 0;
@@ -599,6 +608,7 @@ void nv2a_vsh_prepare(void)
     if (s_dec_valid)
         return;
     s_dec_final = 0;
+    s_dec_inputs = 0;
     for (s = s_start_slot; s < NV2A_VSH_SLOTS; s++) {
         const uint32_t *ins = s_program[s];
         VshIns *d = &s_dec[n++];
@@ -617,6 +627,9 @@ void nv2a_vsh_prepare(void)
         dec_src(ins, 0, &d->src[0]);
         dec_src(ins, 1, &d->src[1]);
         dec_src(ins, 2, &d->src[2]);
+        /* A, B and C share one input index; any of them can read it. */
+        if (d->src[0].kind == 2 || d->src[1].kind == 2 || d->src[2].kind == 2)
+            s_dec_inputs |= 1u << d->in;
         if (field(ins, 3, 0, 1)) {
             s_dec_final = 1;
             break;
@@ -624,6 +637,20 @@ void nv2a_vsh_prepare(void)
     }
     s_dec_n = n;
     s_dec_valid = 1;
+    fog_slice();
+}
+
+uint32_t nv2a_vsh_program(const uint32_t (**words)[4])
+{
+    nv2a_vsh_prepare();
+    *words = (const uint32_t (*)[4])s_program[s_start_slot < NV2A_VSH_SLOTS ? s_start_slot : 0];
+    return s_dec_final ? s_dec_n : 0;
+}
+
+uint32_t nv2a_vsh_input_mask(void)
+{
+    nv2a_vsh_prepare();
+    return s_dec_inputs;
 }
 
 static vec4 dec_read(const VshIns *d, const VshSrc *src,
@@ -654,7 +681,8 @@ static vec4 dec_read(const VshIns *d, const VshSrc *src,
     return r;
 }
 
-static int vsh_run_dec(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
+static int vsh_run_dec(const VshIns *prog, uint32_t n,
+                       const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
 {
     vec4 temp[12], opos;
     float outregs[13][4];
@@ -664,12 +692,12 @@ static int vsh_run_dec(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
     memset(temp, 0, sizeof temp);
     memset(&opos, 0, sizeof opos);
     memset(outregs, 0, sizeof outregs);
-    memcpy(outregs[5], s_carry_fog, sizeof outregs[5]);    /* nv2a_vsh_set_carry_fog */
+    memcpy(outregs[5], s_carry_fog, sizeof outregs[5]);    /* nv2a_vsh_run_carry */
     outregs[3][3] = outregs[4][3] = 1.0f;      /* as vsh_run_ref */
     outregs[9][3] = outregs[10][3] = outregs[11][3] = outregs[12][3] = 1.0f;
 
-    for (k = 0; k < s_dec_n; k++) {
-        const VshIns *d = &s_dec[k];
+    for (k = 0; k < n; k++) {
+        const VshIns *d = &prog[k];
         vec4 a = dec_read(d, &d->src[0], in, temp, &opos, a0);
         vec4 b = dec_read(d, &d->src[1], in, temp, &opos, a0);
         vec4 c = dec_read(d, &d->src[2], in, temp, &opos, a0);
@@ -734,7 +762,7 @@ int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
         nv2a_vsh_prepare();
     if (verify && !(s_cxt_write && nv2a_vsh_writes_constants())) {
         Nv2aVshOutput ref;
-        int r1 = vsh_run_ref(in, &ref), r2 = vsh_run_dec(in, out);
+        int r1 = vsh_run_ref(in, &ref), r2 = vsh_run_dec(s_dec, s_dec_n, in, out);
         checked++;
         if (r1 != r2 || (r1 && memcmp(&ref, out, sizeof ref))) {
             if (differ++ < 10)
@@ -746,5 +774,24 @@ int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
                     checked, differ);
         return r2;
     }
-    return vsh_run_dec(in, out);
+    return vsh_run_dec(s_dec, s_dec_n, in, out);
+}
+
+void nv2a_vsh_run_carry(const float in[NV2A_VSH_INPUTS][4])
+{
+    static int whole = -1;
+    Nv2aVshOutput out, ref;
+
+    if (whole < 0)
+        whole = getenv("RECOMP_VSH_VERIFY") != NULL || getenv("RECOMP_VSH_DUMP") != NULL;
+    if (!s_dec_valid)
+        nv2a_vsh_prepare();
+    if (whole && nv2a_vsh_run(in, &ref)
+            && vsh_run_dec(s_fog, s_fog_n, in, &out) && memcmp(ref.fog, out.fog, sizeof ref.fog)) {
+        static unsigned shown;
+        if (shown++ < 10)
+            fprintf(stderr, "[VSHVERIFY] fog of the shortened program differs\n");
+    }
+    if (s_fog_n && vsh_run_dec(s_fog, s_fog_n, in, &out))
+        memcpy(s_carry_fog, out.fog, sizeof s_carry_fog);
 }

@@ -4367,6 +4367,7 @@ typedef struct {
     GLuint vs;                  /* the program as a vertex stage */
     GLsizei stride;
     int failed;
+    int fog;                    /* it writes oFog.x */
 } Prog;
 
 #define PROG_CACHE 1024         /* power of two */
@@ -4682,6 +4683,9 @@ static Prog *prog_get(const Nv2aProgramBatch *pb)
         for (i = 0; i < NV2A_VSH_INPUTS; i++)
             n += (pb->input_mask >> i) & 1;
         p->stride = (GLsizei)(16 * n);
+        for (i = 0; i < pb->length; i++)
+            if ((pb->program[i][3] >> 15 & 1) && (pb->program[i][3] >> 3 & 0x1FF) == 0x105)
+                p->fog = 1;
         ms = texstat_now_ms() - t0;
         if (shown++ < 64)
             glog("[GPUBE] vertex program %016llX: %u instructions, inputs %04X%s, %s\n",
@@ -4837,11 +4841,13 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
     pc.pf[1] = (float)pb->fog_mode;
     pc.pf[2] = pb->fog_param[0];
     pc.pf[3] = pb->fog_param[1];
-#ifdef NV2A_BACKEND_HAS_CARRY_FOG
-    memcpy(pc.cf, pb->carry_fog, sizeof pc.cf);
-#else
+    /* Only oFog.x is read. A program that writes it hides what was there, which
+     * differs from draw to draw where nothing else of UP does. */
     pc.cf[0] = pc.cf[1] = pc.cf[2] = 0.0f;
     pc.cf[3] = 1.0f;
+#ifdef NV2A_BACKEND_HAS_CARRY_FOG
+    if (!p->fog)
+        memcpy(pc.cf, pb->carry_fog, sizeof pc.cf);
 #endif
     memset(pc.pt, 0, sizeof pc.pt);
     memset(pc.ps, 0, sizeof pc.ps);

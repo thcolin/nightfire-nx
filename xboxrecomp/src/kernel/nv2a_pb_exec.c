@@ -4373,20 +4373,8 @@ static void carry_after_draw(void)
                 s_gpu.late = 0;
         }
     }
-    if (batch_uses_program() && !nv2a_vsh_writes_constants()) {
-        float in[NV2A_VSH_INPUTS][4];
-        Nv2aVshOutput out;
-        for (a = 0; a < NV2A_VSH_INPUTS; a++) {
-            if (a < NV_VERTEX_ATTRS)
-                memcpy(in[a], s_gpu.imm_attr[a], sizeof in[a]);
-            else {
-                in[a][0] = in[a][1] = in[a][2] = 0.0f;
-                in[a][3] = 1.0f;
-            }
-        }
-        if (nv2a_vsh_run((const float (*)[4])in, &out))
-            nv2a_vsh_set_carry_fog(out.fog);
-    }
+    if (batch_uses_program() && !nv2a_vsh_writes_constants())
+        nv2a_vsh_run_carry((const float (*)[4])s_gpu.imm_attr);
 }
 
 static void draw_primitive(void)
