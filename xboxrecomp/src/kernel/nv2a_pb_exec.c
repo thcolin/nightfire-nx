@@ -969,6 +969,23 @@ static void current_surface(Nv2aSurface *out)
     out->swz_h           = s_swz_on ? 1u << ((s_gpu.format >> 24) & 0xF) : 0;
 }
 
+/* SET_WINDOW_CLIP_*[0]: min in bits 0-11, max (inclusive) in 16-27, in
+ * the title's pixels. Type 0 keeps drawing inside, 1 outside; only the
+ * first is handed on. Both words 0 (never sent) means no clip. */
+static void current_window_clip(Nv2aRenderState *r)
+{
+    uint32_t h = s_reg[0x02C0 / 4], v = s_reg[0x02E0 / 4];
+    uint32_t sx = s_gpu.aa_sx > 1.5f ? 2 : 1, sy = s_gpu.aa_sy > 1.5f ? 2 : 1;
+
+    r->window_clip = (h | v) != 0 && s_reg[0x02B4 / 4] == 0;
+    r->window_x0 = (h & 0xFFF) * sx;
+    r->window_x1 = (((h >> 16) & 0xFFF) + 1) * sx;
+    r->window_y0 = (v & 0xFFF) * sy;
+    r->window_y1 = (((v >> 16) & 0xFFF) + 1) * sy;
+    if (r->window_x1 <= r->window_x0 || r->window_y1 <= r->window_y0)
+        r->window_clip = 0;
+}
+
 /* Render state in the NV2A's own values, gathered from what the executor
  * tracks and from the register mirror for what it does not (culling, the
  * depth range). */
@@ -1004,20 +1021,27 @@ static void current_render_state(Nv2aRenderState *r)
     r->poly_offset_factor = reg_f(0x0384);           /* SET_POLYGON_OFFSET_SCALE_FACTOR */
     r->poly_offset_units = reg_f(0x0388);            /* SET_POLYGON_OFFSET_BIAS */
     r->z_perspective     = (s_reg[0x0290 / 4] >> 16) & 1; /* SET_CONTROL0 */
-    /* SET_WINDOW_CLIP_*[0]: min in bits 0-11, max (inclusive) in 16-27, in
-     * the title's pixels. Type 0 keeps drawing inside, 1 outside; only the
-     * first is handed on. Both words 0 (never sent) means no clip. */
-    {
-        uint32_t h = s_reg[0x02C0 / 4], v = s_reg[0x02E0 / 4];
-        uint32_t sx = s_gpu.aa_sx > 1.5f ? 2 : 1, sy = s_gpu.aa_sy > 1.5f ? 2 : 1;
-        r->window_clip = (h | v) != 0 && s_reg[0x02B4 / 4] == 0;
-        r->window_x0 = (h & 0xFFF) * sx;
-        r->window_x1 = (((h >> 16) & 0xFFF) + 1) * sx;
-        r->window_y0 = (v & 0xFFF) * sy;
-        r->window_y1 = (((v >> 16) & 0xFFF) + 1) * sy;
-        if (r->window_x1 <= r->window_x0 || r->window_y1 <= r->window_y0)
-            r->window_clip = 0;
-    }
+    current_window_clip(r);
+}
+
+/* A triangle's bounds inside the surface clip and the window clip, which
+ * split-screen sets to one player's view. */
+static void clip_bounds(int *x0, int *y0, int *x1, int *y1)
+{
+    Nv2aRenderState r;
+    int cx1 = (int)(s_gpu.clip_x + s_gpu.clip_w), cy1 = (int)(s_gpu.clip_y + s_gpu.clip_h);
+
+    if (*x0 < (int)s_gpu.clip_x) *x0 = (int)s_gpu.clip_x;
+    if (*y0 < (int)s_gpu.clip_y) *y0 = (int)s_gpu.clip_y;
+    if (*x1 > cx1) *x1 = cx1;
+    if (*y1 > cy1) *y1 = cy1;
+    current_window_clip(&r);
+    if (!r.window_clip)
+        return;
+    if (*x0 < (int)r.window_x0) *x0 = (int)r.window_x0;
+    if (*y0 < (int)r.window_y0) *y0 = (int)r.window_y0;
+    if (*x1 > (int)r.window_x1) *x1 = (int)r.window_x1;
+    if (*y1 > (int)r.window_y1) *y1 = (int)r.window_y1;
 }
 
 static int sample_texture(uint32_t u, uint32_t v, uint32_t *argb);
@@ -1815,10 +1839,7 @@ static void raster_triangle(const float a[2], const float b[2],
     miny = (int)floorf(fminf(a[1], fminf(b[1], c[1])));
     maxy = (int)ceilf (fmaxf(a[1], fmaxf(b[1], c[1])));
 
-    if (minx < (int)s_gpu.clip_x) minx = (int)s_gpu.clip_x;
-    if (miny < (int)s_gpu.clip_y) miny = (int)s_gpu.clip_y;
-    if (maxx > (int)(s_gpu.clip_x + s_gpu.clip_w)) maxx = (int)(s_gpu.clip_x + s_gpu.clip_w);
-    if (maxy > (int)(s_gpu.clip_y + s_gpu.clip_h)) maxy = (int)(s_gpu.clip_y + s_gpu.clip_h);
+    clip_bounds(&minx, &miny, &maxx, &maxy);
     if (minx >= maxx || miny >= maxy) {
         s_gpu.tris_skipped_offscreen++;
         return;
@@ -3124,10 +3145,7 @@ static void raster_xf_triangle_snapped(const Nv2aVshOutput *va, const Nv2aVshOut
     T.maxx = (int)ceilf (fmaxf(a[0], fmaxf(b[0], c[0])));
     T.miny = (int)floorf(fminf(a[1], fminf(b[1], c[1])));
     T.maxy = (int)ceilf (fmaxf(a[1], fmaxf(b[1], c[1])));
-    if (T.minx < (int)s_gpu.clip_x) T.minx = (int)s_gpu.clip_x;
-    if (T.miny < (int)s_gpu.clip_y) T.miny = (int)s_gpu.clip_y;
-    if (T.maxx > (int)(s_gpu.clip_x + s_gpu.clip_w)) T.maxx = (int)(s_gpu.clip_x + s_gpu.clip_w);
-    if (T.maxy > (int)(s_gpu.clip_y + s_gpu.clip_h)) T.maxy = (int)(s_gpu.clip_y + s_gpu.clip_h);
+    clip_bounds(&T.minx, &T.miny, &T.maxx, &T.maxy);
     if (T.maxx > NV_ZBUF_W) T.maxx = NV_ZBUF_W;
     if (T.maxy > NV_ZBUF_H) T.maxy = NV_ZBUF_H;
     if (T.minx >= T.maxx || T.miny >= T.maxy) {
