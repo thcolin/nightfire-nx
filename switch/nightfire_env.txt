@@ -38,6 +38,11 @@ RECOMP_LANGUAGE=4
 # Buttons by label (Switch A = Xbox A, the default) or by position
 # (Switch B = Xbox A, as the Xbox pad is laid out).
 #RECOMP_PAD_LAYOUT=position
+# single: each detached Joy-Con is one player, held sideways, for up to four.
+# Default: a pair is one player.
+#RECOMP_NX_JOYCON=single
+# 0: the stick of a sideways Joy-Con is not turned with it.
+#RECOMP_NX_JOYCON_ROTATE=0
 # 0: no HD rumble.
 #RECOMP_RUMBLE=0
 

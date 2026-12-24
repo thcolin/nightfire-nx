@@ -144,6 +144,11 @@ Buttons go by name: A on the Switch is A on the Xbox, as the game's own prompts 
 | White, Black | L, R |
 | Start, Back | +, − |
 
+Split screen takes up to four controllers, and players follow the numbers the console gives them. The Joy-Cons attached to
+the console are player 1, and one other controller is player 2. With two other controllers or more, controller 1 and the
+attached Joy-Cons are both player 1: four players need four controllers besides the attached Joy-Cons. A controller can be
+connected or turned off during a game. Not tried on a console yet.
+
 A tap on **−** also opens the port's own menu, over the game: D-pad to move, A to change, B to close. It shows or hides the
 frame counter, and can force the clocks.
 
@@ -156,6 +161,7 @@ frame counter, and can force the clocks.
 | `RECOMP_LANGUAGE` | 1 English, 2 Japanese, 3 German, **4 French (default)**, 5 Spanish, 6 Italian |
 | `RECOMP_FPS_OVERLAY=0` | no frame counter |
 | `RECOMP_PAD_LAYOUT=position` | face buttons placed as on an Xbox pad, not by name |
+| `RECOMP_NX_JOYCON=single` | one detached Joy-Con per player, held sideways, with its one stick |
 | `RECOMP_RUMBLE=0` | no rumble |
 
 The clocks are left to sys-clk unless you force them, here or in the − menu.
