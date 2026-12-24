@@ -307,10 +307,13 @@ void sub_00106220_enter(void)
 extern void sub_00103730_gen(void);
 extern void sub_00106650(void);
 int nf_enhanced(void);  /* main.c */
+uint64_t xbox_HostNowNs(void);                       /* xboxrecomp host_time.h */
+static uint64_t s_present_ns;    /* spent in Present, for the [STEPS] line */
 
 void sub_00103730(void)
 {
     uint32_t dev = 0, flags, fence, eax;
+    uint64_t t;
     int waits = 0;
 
     if (nf_enhanced() && (dev = MEM32(0x1117C0)) != 0) {
@@ -319,7 +322,9 @@ void sub_00103730(void)
             flags = 5;
         waits = (MEM32(dev + 8) & 0x4000) ? (flags & 3) != 0 : (flags & 4) != 0;
     }
+    t = xbox_HostNowNs();
     sub_00103730_gen();
+    s_present_ns += xbox_HostNowNs() - t;
     if (waits) {
         fence = MEM32(dev + 0x2124 + (MEM32(dev + 0x2C10) & 1) * 4);
         if (fence) {
@@ -1338,11 +1343,78 @@ void sub_00069C50(void)
     MEM32(sp + 0x20) = (uint32_t)count;
 }
 
+/* How fast the game goes, every 10 s: logic steps, pictures, and how long each
+ * picture had the title wait in Present (sub_00103730). A picture's time less
+ * that wait is the title's own work. */
+static void steps_report(int picture)
+{
+    static uint32_t steps, pictures;
+    static uint64_t t0;
+    uint64_t now = xbox_HostNowNs();
+
+    steps++;
+    pictures += picture;
+    if (!t0)
+        t0 = now;
+    if (now - t0 < 10000000000ull || !pictures)
+        return;
+    fprintf(stderr, "[STEPS] %.1f logic steps/s, %.1f pictures/s, %.1f ms a picture"
+                    " waiting in Present\n", steps * 1e9 / (now - t0),
+            pictures * 1e9 / (now - t0), s_present_ns / 1e6 / pictures);
+    steps = pictures = 0;
+    s_present_ns = 0;
+    t0 = now;
+}
+
+/* NF_CATCH_UP=n (absent: the title as it is): the game keeps its speed when
+ * the pictures come late. The title takes one logic step (sub_0006AA90, 1/50
+ * s) for each picture it draws (sub_000DAC20), and nothing makes up for a
+ * late one: at 25 pictures a second it plays at half speed. With n over 1, a
+ * step the vblanks have left behind raises [0x1F65C0], the title's own flag
+ * for a step without a picture: sub_0006ACA0 then goes round without drawing
+ * and clears it, and the entities keep what the last picture saw of them
+ * (sub_0002DD00). At most n steps a picture, so that slow steps cannot keep
+ * the pictures away; a long delay, a load, is forgotten.
+ *
+ * Called once a logic step. Returns 1 when the step has no picture. */
+uint32_t xbox_VblankCount(void);                     /* xboxrecomp kernel.h */
+
+static int catch_up(void)
+{
+    static int max = -1, late, row;
+    static uint32_t vblank;
+    uint32_t now = xbox_VblankCount(), depth = MEM16(0x17BFE8);
+
+    if (max < 0) {
+        const char *e = getenv("NF_CATCH_UP");
+        max = e && atoi(e) > 1 ? atoi(e) : 1;
+    }
+    late += (int)(now - vblank) - 1;                 /* this step pays for one */
+    vblank = now;
+    /* One vblank behind is the jitter of a game on time. State 2: playing,
+     * menus included (sub_0006ACA0's stack of states). */
+    if (late < 2 || row >= max - 1 || !depth || MEM32(0x17BFEC + depth * 4) != 2) {
+        row = 0;
+        late = late > max ? max : late < -2 ? -2 : late;
+        return 0;
+    }
+    row++;
+    MEM8(0x1F65C0) = 1;
+    /* What the drawing counts down once a picture: the rumble's time and the
+     * motion blur's. */
+    g_esp -= 4;
+    MEM32(g_esp) = 0x0006CF50;
+    sub_000DD260();
+    MEM8(0x1F667C) = MEM8(0x1F667C) < 0x10 ? 0 : MEM8(0x1F667C) - 0x10;
+    return 1;
+}
+
 void sub_0006CF50(void)
 {
     int forward, left;
     float f, l;
 
+    steps_report(!catch_up());
     sub_0006CF50_gen();
     if (!nf_enhanced())
         return;

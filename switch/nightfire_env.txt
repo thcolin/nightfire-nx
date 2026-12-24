@@ -21,6 +21,13 @@ RECOMP_LANGUAGE=4
 # the console.
 #NF_MODE=enhanced
 
+# The missions on foot, the menus and the split screen (default.xbe) take one
+# logic step per picture: under 50 pictures a second they slow down with them.
+# N over 1: up to N steps per picture, so that they keep their speed. The log
+# says how fast they go every 10 s ("[STEPS]"). Unset: as on the console.
+# Not tried on the Switch yet.
+#NF_CATCH_UP=2
+
 # Clocks, MHz (the hardware's closest rate not above it; the system's when
 # unset; the old ones come back on exit). Docked rates, in both modes: more
 # heat and battery handheld. A running sys-clk / Horizon OC wins unless
