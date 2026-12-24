@@ -4188,8 +4188,9 @@ static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
         if (delay_ms == 0 && rel_100ns > 0)
             delay_ms = 1;
     } else if (due_100ns > 0) {
-        ULONGLONG now_100ns = xbox_KeQueryInterruptTime();
-        long long delta_100ns = due_100ns - (long long)now_100ns;
+        LARGE_INTEGER now_100ns;        /* absolute: since 1601 */
+        xbox_KeQuerySystemTime(&now_100ns);
+        long long delta_100ns = due_100ns - now_100ns.QuadPart;
         if (delta_100ns <= 0) {
             delay_ms = 0;
         } else {
