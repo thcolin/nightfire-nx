@@ -35,14 +35,17 @@ All pictures are captures from the console, frame counter included.
 | Intro movies, title, menus | ✅ |
 | Mission 1, Paris: shooting from the helicopter, then the car | ✅ played on the console |
 | Mission 2, The Exchange | ✅ played on the console |
-| Later missions | ❔ not tried yet |
+| Later missions | ❔ each part played for a minute in the Linux build, not tried on the console |
 | Profiles: create, save, load after a restart | ✅ |
-| Saving after a finished mission | ❔ not checked |
-| Split-screen multiplayer | ❔ not tried yet |
+| Saving after a finished mission | ✅ in the Linux build: written, then read after a restart |
+| Split-screen multiplayer | ❔ 1 to 4 players, the eight maps and the twelve modes in the Linux build, not tried on the console |
 | Docked mode | ❔ never measured. Output is 1080p if the console is docked when the game starts |
 
 Known problems:
 
+- The missions on foot, the menus and the split screen slow down with the frame rate. The game takes one step of
+  1/50 s per frame, so at 24 fps The Exchange plays at about half speed. `NF_CATCH_UP=2` (see [Settings](#settings))
+  is there to fix it, and still has to be tried on a console. The driving missions keep their speed.
 - Small white dots around the trees in Paris. They may be in the original game.
 - Shaders are compiled again at every start, about 2.5 s in total on the way to Paris, in short pauses. The
   cache folder stays empty: the Switch's OpenGL driver does not give compiled programs back.
@@ -164,6 +167,7 @@ frame counter, and can force the clocks.
 |---|---|
 | `RECOMP_LANGUAGE` | 1 English, 2 Japanese, 3 German, **4 French (default)**, 5 Spanish, 6 Italian |
 | `RECOMP_FPS_OVERLAY=0` | no frame counter |
+| `NF_CATCH_UP=2` | up to 2 game steps per frame, so that the missions on foot keep their speed under 50 fps. Off by default, not tried on a console yet |
 | `RECOMP_PAD_LAYOUT=position` | face buttons placed as on an Xbox pad, not by name |
 | `RECOMP_NX_JOYCON=single` | one detached Joy-Con per player, held sideways, with its one stick |
 | `RECOMP_RUMBLE=0` | no rumble |
