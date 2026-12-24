@@ -27,9 +27,10 @@
  * handheld and No1 are two players (handheld player 1, No1 player 2). No3 and
  * No4 are one more player each, and the players always follow each other: with
  * nothing in handheld and No1, No2 is player 1 (nx_slots.h, nx_slots_test.c).
- * The log names each change (`[NX] pads:`). Each player gets its own port's
- * rumble (xbox_nx_pad_rumble): the Xbox's left, heavy motor as the low band,
- * its right, light motor as the high band, on both sides of the pad.
+ * The log names each change (`[NX] pads:`). Each player is one USB pad,
+ * plugged in while that player has a controller (usb/ohci.c), and gets its own
+ * port's rumble (xbox_nx_pad_rumble): the Xbox's left, heavy motor as the low
+ * band, its right, light motor as the high band, on both sides of the pad.
  *
  * RECOMP_NX_JOYCON=single puts No1 to No4 in single Joy-Con mode, so
  * detached Joy-Cons are one player each, held sideways:
@@ -142,6 +143,8 @@ unsigned xbox_nx_menu_edges(void)
     return k;
 }
 
+static void nx_rumble_send(unsigned slots, uint16_t left, uint16_t right);
+
 /* Bit mask of the slots that make up each player, from what is connected
  * now (see the top of the file). Called with s_lock held. */
 static void nx_assign(unsigned mask[NX_PADS])
@@ -170,7 +173,22 @@ static void nx_assign(unsigned mask[NX_PADS])
         }
         fprintf(stderr, "%s\n", line);
         memcpy(shown, mask, sizeof shown);
+        /* A vibration lasts until the next value: a slot that changes player
+         * would keep the one its former player was given. */
+        nx_rumble_send(on, 0, 0);
     }
+}
+
+int xbox_nx_pad_connected(unsigned port)
+{
+    unsigned mask[NX_PADS];
+
+    mutexLock(&s_lock);
+    if (!s_ready)
+        nx_pad_init();
+    nx_assign(mask);
+    mutexUnlock(&s_lock);
+    return port < NX_PADS && mask[port] != 0;
 }
 
 /* One Joy-Con held sideways, rail up: the face buttons as Nintendo places
@@ -338,16 +356,41 @@ static int nx_rumble_refresh(NxRumbleTarget *t, int active)
     return t->count;
 }
 
-void xbox_nx_pad_rumble(unsigned port, uint16_t left, uint16_t right)
+/* The same vibration on every slot of `slots`. Called with s_lock held. */
+static void nx_rumble_send(unsigned slots, uint16_t left, uint16_t right)
 {
     static NxRumbleTarget targets[NX_SRCS];
-    static int disabled = -1;
     HidVibrationDeviceHandle handles[2 * NX_SRCS];
     HidVibrationValue values[2 * NX_SRCS];
     HidVibrationValue v;
-    unsigned mask[NX_PADS];
     s32 n = 0;
     int i, k;
+
+    /* Standard HD rumble resonances: 160 Hz low band, 320 Hz high band. */
+    v.amp_low   = (float)left  / 65535.0f;
+    v.freq_low  = 160.0f;
+    v.amp_high  = (float)right / 65535.0f;
+    v.freq_high = 320.0f;
+    for (i = 0; i < NX_SRCS; i++) {
+        int c;
+        if (!(slots & (1u << i)))
+            continue;
+        targets[i].id = s_src_id[i];
+        c = nx_rumble_refresh(&targets[i], 1);
+        for (k = 0; k < c; k++) {
+            handles[n] = targets[i].handles[k];
+            values[n] = v;
+            n++;
+        }
+    }
+    if (n)
+        hidSendVibrationValues(handles, values, n);
+}
+
+void xbox_nx_pad_rumble(unsigned port, uint16_t left, uint16_t right)
+{
+    static int disabled = -1;
+    unsigned mask[NX_PADS];
 
     if (port >= NX_PADS)
         return;
@@ -364,26 +407,7 @@ void xbox_nx_pad_rumble(unsigned port, uint16_t left, uint16_t right)
         return;
     }
     nx_assign(mask);
-
-    /* Standard HD rumble resonances: 160 Hz low band, 320 Hz high band. */
-    v.amp_low   = (float)left  / 65535.0f;
-    v.freq_low  = 160.0f;
-    v.amp_high  = (float)right / 65535.0f;
-    v.freq_high = 320.0f;
-    for (i = 0; i < NX_SRCS; i++) {
-        int c;
-        if (!(mask[port] & (1u << i)))
-            continue;
-        targets[i].id = s_src_id[i];
-        c = nx_rumble_refresh(&targets[i], 1);
-        for (k = 0; k < c; k++) {
-            handles[n] = targets[i].handles[k];
-            values[n] = v;
-            n++;
-        }
-    }
-    if (n)
-        hidSendVibrationValues(handles, values, n);
+    nx_rumble_send(mask[port], left, right);
     mutexUnlock(&s_lock);
 }
 #endif

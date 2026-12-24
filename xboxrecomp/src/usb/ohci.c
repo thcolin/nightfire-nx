@@ -410,6 +410,7 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
 #define TD_DP_IN       2u
 #define TD_CC_NOERROR  0u
 #define TD_CC_STALL    4u
+#define TD_CC_NOTRESPONDING 5u
 #define TD_CC_DATAUNDERRUN 9u
 #define TD_ROUNDING    (1u << 18)   /* bufferRounding: a short packet is fine */
 
@@ -436,20 +437,54 @@ static int     g_ctrl_sent_[USB_GAMEPAD_MAX];
 #define g_ctrl_len  g_ctrl_len_[pad]
 #define g_ctrl_sent g_ctrl_sent_[pad]
 
-/* Pads plugged in so far, in port order. */
-static int s_plugged_pads;
+/* The root port of the first pad (RECOMP_USB_PORT, see xbox_OhciInit); each
+ * other pad has the next one. */
+static unsigned s_first_port;
+
+static unsigned pad_port(int pad)
+{
+    return (s_first_port + (unsigned)pad) % s_ndp;
+}
+
+static uint32_t *pad_port_status(int pad)
+{
+    return &s_hc[s_device_hc].reg[HcRhPortStatus1 / 4 + pad_port(pad)];
+}
+
+static int pad_plugged(int pad)
+{
+    return (*pad_port_status(pad) & PORT_CCS) != 0;
+}
+
+/* Plug a pad in or pull it out: what a hub does to its port, and the
+ * interrupt that has the driver look. */
+static void pad_plug(OhciController *hc, int pad, int in)
+{
+    uint32_t *ps = pad_port_status(pad);
+
+    usb_gamepad_detach(pad);
+    if (in)
+        *ps |= PORT_CCS | PORT_CSC;
+    else
+        *ps = (*ps & ~(PORT_CCS | PORT_PES | PORT_PSS)) | PORT_CSC | PORT_PESC;
+    hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
+    fprintf(stderr, "  [OHCI%d] pad %d %s port %u\n", hc->index, pad + 1,
+            in ? "arriving on" : "leaving", pad_port(pad) + 1);
+    fflush(stderr);
+}
 
 /* Which pad an endpoint descriptor talks to: by its function address, and
  * address 0 -- the default address a device answers before SET_ADDRESS --
  * is the plugged pad that has not been given one yet. Pads are plugged one
- * at a time, each after the previous is configured, so there is never more
- * than one at address 0. */
+ * at a time, each after the others are configured, so there is never more
+ * than one at address 0. A pad hears nothing until the driver has reset its
+ * port, which is what enables it. */
 static int ohci_pad_for(uint32_t ed0)
 {
     uint32_t fa = ed0 & 0x7Fu;
     int d;
-    for (d = 0; d < s_plugged_pads; d++)
-        if (fa ? usb_gamepad_address(d) == fa : usb_gamepad_address(d) == 0)
+    for (d = 0; d < s_npads; d++)
+        if ((*pad_port_status(d) & PORT_PES) && usb_gamepad_address(d) == fa)
             return d;
     return -1;
 }
@@ -585,7 +620,7 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
     int      pad = ohci_pad_for(ed0);
 
     if (pad < 0)
-        return TD_CC_NOERROR;   /* no device at that address: ignore */
+        return TD_CC_NOTRESPONDING;     /* no device at that address */
 
     if (s_trace) {
         static unsigned n;
@@ -1097,13 +1132,12 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
      * what killed the process here, two interrupts in, with no fault report
      * because the fault was in the runtime rather than in the title. */
     unsigned waited = 0;
-    int plugged = 0;
     uint32_t last_status = 0;
     unsigned repeats = 0;
     unsigned held_off = 0;
     int      held_off_warned = 0, held_off_forced = 0, gated = 0;
     unsigned last_ack = 0;
-    unsigned first_port = 0, settle = 0;
+    unsigned quiet = 50;        /* passes since the last change of a pad */
 
     (void)unused;
     {
@@ -1136,45 +1170,34 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         if (!(enable & INTR_MIE))
             continue;
 
-        /* Plug the device in once, after the driver is running and listening.
-         * Presenting it earlier does not work: the driver clears the connect
+        /* Plug the pads in and out, once the driver is running and listening.
+         * Presenting one earlier does not work: the driver clears the connect
          * change during its own bring-up scan, and a reset clears interrupt
          * status, so a device that was always there is one that never
-         * arrives. */
-        if (!plugged && (enable & INTR_RHSC)) {
-            /* Which port the device appears on decides which controller slot
-             * XAPI assigns it, and a title that reads "player 1" without
-             * asking which port pressed Start looks at slot 0. The default is
-             * root port 3 (index 2), controller port 1, when there are four;
-             * RECOMP_USB_PORT (0..3) picks another. */
-            const char *pspec = getenv("RECOMP_USB_PORT");
-            unsigned port = pspec ? (unsigned)atoi(pspec) : (s_ndp >= 4 ? 2u : 0u);
-            if (port >= s_ndp) port = s_ndp - 1u;
-            hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
-            hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
-            plugged = 1;
-            s_plugged_pads = 1;
-            first_port = port;
-            fprintf(stderr, "  [OHCI0] operational after %u ms; device "
-                            "arriving on port %u\n", waited * 20, port + 1);
-            fflush(stderr);
-        }
+         * arrives.
+         *
+         * One change at a time, 0.2 s after the last one is over: there is
+         * only ever one device at the default address, and none leaves in the
+         * middle of its enumeration. */
+        if (enable & INTR_RHSC) {
+            int p, changed = 0;
 
-        /* More pads, one at a time: each arrives after the previous one is
-         * configured, on the next port, so the driver enumerates them in
-         * turn and there is only ever one device at the default address.
-         * RECOMP_USB_PADS sets how many (1-4). */
-        if (plugged && s_plugged_pads < s_npads
-            && usb_gamepad_configured(s_plugged_pads - 1)) {
-            if (++settle > 50) {                 /* ~1 s after the last */
-                unsigned port = (first_port + (unsigned)s_plugged_pads) % s_ndp;
-                hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
-                hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
-                fprintf(stderr, "  [OHCI0] pad %d arriving on port %u%c",
-                        s_plugged_pads + 1, port + 1, 10);
-                fflush(stderr);
-                s_plugged_pads++;
-                settle = 0;
+            quiet++;
+            for (p = 0; p < s_npads; p++)
+                if (pad_plugged(p) && !usb_gamepad_configured(p))
+                    quiet = 0;
+            if (quiet > 50) {
+                for (p = 0; p < s_npads; p++)
+                    if (pad_plugged(p) && !usb_gamepad_present(p)) {
+                        pad_plug(hc, p, 0);
+                        changed = 1;
+                    }
+                for (p = 0; p < s_npads && !changed; p++)
+                    if (!pad_plugged(p) && usb_gamepad_present(p)) {
+                        pad_plug(hc, p, 1);
+                        changed = 1;
+                    }
+                quiet = changed ? 0 : 50;
             }
         }
 
@@ -1396,6 +1419,14 @@ void xbox_OhciInit(void)
         }
         if ((unsigned)s_npads > s_ndp)
             s_ndp = (unsigned)s_npads;      /* a port for every pad */
+        /* Which port a device appears on decides which controller slot XAPI
+         * assigns it, and a title that reads "player 1" without asking which
+         * port pressed Start looks at slot 0. The default is root port 3
+         * (index 2), controller port 1, when there are four; RECOMP_USB_PORT
+         * (0..3) picks another. */
+        const char *portspec = getenv("RECOMP_USB_PORT");
+        s_first_port = portspec ? (unsigned)atoi(portspec) : (s_ndp >= 4 ? 2u : 0u);
+        if (s_first_port >= s_ndp) s_first_port = s_ndp - 1u;
     }
 #if !defined(OHCI_TRAP_WIN32) && !defined(OHCI_TRAP_POSIX_A64) && !defined(__SWITCH__)
     /* No decoder for this host's instructions, so a trapped access could not

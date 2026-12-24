@@ -41,6 +41,14 @@ int usb_gamepad_report(int pad, uint8_t *out, int max);
 uint8_t usb_gamepad_address(int pad);
 int usb_gamepad_configured(int pad);
 
+/* Whether pad `pad` is plugged in: on the Switch, while its player has a
+ * controller; elsewhere always, since the keyboard and the pad script drive
+ * pads the host does not have. A script step "p2-unplug:5000" pulls one out. */
+int usb_gamepad_present(int pad);
+
+/* Pad `pad` was plugged in or pulled out: no address, not configured. */
+void usb_gamepad_detach(int pad);
+
 /* Up to four pads, one per Xbox controller port. Pad n is driven by host
  * XInput pad n and by pad-script steps prefixed "p<n+1>-". */
 #define USB_GAMEPAD_MAX 4

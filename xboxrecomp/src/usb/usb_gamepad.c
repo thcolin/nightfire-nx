@@ -57,6 +57,12 @@ static uint8_t s_configuration[USB_GAMEPAD_MAX];
 uint8_t usb_gamepad_address(int pad) { return s_address[pad & 3]; }
 int usb_gamepad_configured(int pad) { return s_configuration[pad & 3] != 0; }
 
+void usb_gamepad_detach(int pad)
+{
+    s_address[pad & 3] = 0;
+    s_configuration[pad & 3] = 0;
+}
+
 /* ---- control transfers ------------------------------------------------- */
 
 #define REQ_GET_STATUS         0x00
@@ -295,6 +301,7 @@ static uint8_t synthetic_buttons(void)
  * Buttons: up down left right start back lthumb rthumb (the digital byte),
  * a b x y black white lt rt (the analog bytes, reported fully pressed), and
  * lleft lright lup ldown / rleft rright rup rdown (a stick at full throw).
+ * "unplug" pulls the pad out for the time of the hold.
  * Every entry is printed as it fires, so a run log says what was pressed when.
  *
  * RECOMP_PAD_LIVE=<file> is the same thing driven while the title runs: each
@@ -315,11 +322,13 @@ typedef struct {
     uint8_t pad;             /* which controller: "p2-a" is pad 1 */
     uint8_t stick;           /* full deflection: 1 L-left 2 L-right 4 L-up
                                 8 L-down, then the same four for the right */
+    uint8_t unplug;
     int announced;
 } PadStep;
 
 static PadStep s_script[PAD_SCRIPT_MAX];
 static int     s_script_len = -1;
+static unsigned long s_script_t0;       /* the first report, 0 until it */
 
 static int same_word(const char *a, const char *b, size_t n)
 {
@@ -392,7 +401,9 @@ static void pad_script_parse(const char *text)
         }
         for (;;) {
             size_t n = strcspn(b, "+:,\r\n ");
-            if (!pad_button_bits(b, n, &st.digital, &st.analog, &st.stick))
+            if (n == 6 && same_word(b, "unplug", n))
+                st.unplug = 1;
+            else if (!pad_button_bits(b, n, &st.digital, &st.analog, &st.stick))
                 fprintf(stderr, "  PAD: unknown button \"%.*s\"\n", (int)n, b);
             b += n;
             if (*b != '+')
@@ -509,16 +520,15 @@ static void pad_live_poll(unsigned long t)
 
 static void pad_script_apply(int pad, uint8_t *out)
 {
-    static unsigned long t0;
     unsigned long now, t;
     int i, j;
 
     if (s_script_len < 0)
         pad_script_load();
     now = (unsigned long)GetTickCount();
-    if (!t0)
-        t0 = now;
-    t = now - t0;
+    if (!s_script_t0)
+        s_script_t0 = now;
+    t = now - s_script_t0;
     pad_live_poll(t);
     if (s_script_len == 0)
         return;
@@ -554,6 +564,24 @@ static void pad_script_apply(int pad, uint8_t *out)
             memcpy(&out[12], ax, sizeof ax);
         }
     }
+}
+
+int usb_gamepad_present(int pad)
+{
+    unsigned long t = (unsigned long)GetTickCount() - s_script_t0;
+    int i;
+
+#if defined(__SWITCH__)
+    if (!xbox_InputIsConnected((DWORD)pad))
+        return 0;
+#endif
+    for (i = 0; s_script_t0 && i < s_script_len; i++) {
+        const PadStep *st = &s_script[i];
+        if (st->unplug && st->pad == pad && t >= st->at_ms
+            && t < st->at_ms + st->hold_ms)
+            return 0;
+    }
+    return 1;
 }
 
 /* RECOMP_INPUT_LOG=1: every change the title can see in a pad's report, as
