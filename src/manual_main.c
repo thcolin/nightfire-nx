@@ -1409,11 +1409,33 @@ static int catch_up(void)
     return 1;
 }
 
+#ifdef __SWITCH__
+void xbox_nx_pads_hold(unsigned ports);  /* xboxrecomp xinput_nx.h */
+
+/* The ports whose controllers keep their place: those of a match's players,
+ * [0x1FE826 + 0x158 i] for each of the [0x260044]. sub_000BEC90 sets
+ * [0x260018] with each level, 1 for a multiplayer one; the menus are a level
+ * too, 0x07000048, and set it before the match. */
+static void hold_pads(void)
+{
+    uint32_t level = MEM32(0x1F658C), i;
+    unsigned ports = 0;
+
+    if (MEM32(0x260018) && level && level != 0x07000048)
+        for (i = 0; i < MEM32(0x260044) && i < 4; i++)
+            ports |= 1u << (MEM8(0x1FE826 + i * 0x158) & 3);
+    xbox_nx_pads_hold(ports);
+}
+#endif
+
 void sub_0006CF50(void)
 {
     int forward, left;
     float f, l;
 
+#ifdef __SWITCH__
+    hold_pads();
+#endif
     steps_report(!catch_up());
     sub_0006CF50_gen();
     if (!nf_enhanced())

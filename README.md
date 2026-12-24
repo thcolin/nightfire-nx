@@ -153,8 +153,12 @@ Buttons go by name: A on the Switch is A on the Xbox, as the game's own prompts 
 
 Split screen takes up to four controllers, and players follow the numbers the console gives them. The Joy-Cons attached to
 the console are player 1, and one other controller is player 2. With two other controllers or more, controller 1 and the
-attached Joy-Cons are both player 1: four players need four controllers besides the attached Joy-Cons. A controller can be
-connected or turned off during a game. Not tried on a console yet.
+attached Joy-Cons are both player 1: four players need four controllers besides the attached Joy-Cons.
+
+During a match, a player whose controller turns off keeps their place: the game pauses and asks for it. Turn it on again and
+press +. Another controller can replace it if you turn it on at that moment; one that was already on must be turned off
+first. If several are off, turn them on in the order of the players, because the console gives the lowest free number to the
+first. In the menus and the missions, players follow the numbers again. None of this has been tried on a console yet.
 
 A tap on **−** also opens the port's own menu, over the game: D-pad to move, A to change, B to close. It shows or hides the
 frame counter, and can force the clocks.

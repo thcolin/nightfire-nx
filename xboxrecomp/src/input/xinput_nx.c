@@ -27,6 +27,12 @@
  * handheld and No1 are two players (handheld player 1, No1 player 2). No3 and
  * No4 are one more player each, and the players always follow each other: with
  * nothing in handheld and No1, No2 is player 1 (nx_slots.h, nx_slots_test.c).
+ *
+ * During a match, which the title declares with xbox_nx_pads_hold, a player
+ * whose controller goes off keeps his place instead: his port is unplugged,
+ * the others stay, and the title asks for the controller. It comes back to the
+ * same slot; or one that joins in a slot nobody had takes the place.
+ *
  * The log names each change (`[NX] pads:`). Each player is one USB pad,
  * plugged in while that player has a controller (usb/ohci.c), and gets its own
  * port's rumble (xbox_nx_pad_rumble): the Xbox's left, heavy motor as the low
@@ -66,6 +72,7 @@ static const char *const s_src_name[NX_SRCS] = {
 
 static PadState s_src[NX_SRCS];
 static int      s_ready;
+static unsigned s_held;     /* xbox_nx_pads_hold's ports */
 static Mutex    s_lock;
 static int      s_positional;
 static int      s_rotate = 1;
@@ -150,13 +157,33 @@ static void nx_rumble_send(unsigned slots, uint16_t left, uint16_t right);
 static void nx_assign(unsigned mask[NX_PADS])
 {
     static unsigned shown[NX_PADS] = { ~0u };
-    unsigned on = 0;
+    static unsigned own[NX_PADS];
+    static u64 since[NX_SRCS];
+    u64 now = armGetSystemTick();
+    unsigned on = 0, fresh = 0;
     int i, p;
 
-    for (i = 0; i < NX_SRCS; i++)
-        if (hidGetNpadStyleSet(s_src_id[i]))
-            on |= 1u << i;
-    nx_players(on, mask);
+    for (i = 0; i < NX_SRCS; i++) {
+        if (!hidGetNpadStyleSet(s_src_id[i])) {
+            since[i] = 0;
+            continue;
+        }
+        on |= 1u << i;
+        if (!since[i])
+            since[i] = now;
+        if (armTicksToNs(now - since[i]) < 100000000u)
+            fresh |= 1u << i;
+    }
+    if (s_held) {
+        /* Joy-Cons that move to the console's rails change slots: the new one
+         * waits 0.1 s, so that the old one is off when it is given. */
+        for (p = 0; p < NX_PADS; p++)
+            fresh &= ~own[p];
+        nx_match_players(on & ~fresh, s_held, own, mask);
+    } else {
+        nx_players(on, mask);
+        memcpy(own, mask, sizeof own);
+    }
     if (memcmp(mask, shown, sizeof shown) != 0) {
         char line[128];
         int n = snprintf(line, sizeof line, "  [NX] pads:");
@@ -189,6 +216,16 @@ int xbox_nx_pad_connected(unsigned port)
     nx_assign(mask);
     mutexUnlock(&s_lock);
     return port < NX_PADS && mask[port] != 0;
+}
+
+void xbox_nx_pads_hold(unsigned ports)
+{
+    mutexLock(&s_lock);
+    if (ports != s_held)
+        fprintf(stderr, "  [NX] pads: %s (ports %X)\n",
+                ports ? "places kept for the match" : "match over", ports);
+    s_held = ports;
+    mutexUnlock(&s_lock);
 }
 
 /* One Joy-Con held sideways, rail up: the face buttons as Nintendo places
