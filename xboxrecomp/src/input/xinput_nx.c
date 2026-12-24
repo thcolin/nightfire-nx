@@ -24,14 +24,15 @@
  * controller that wakes up takes the lowest free slot, so a second Joy-Con
  * pair joining a console played in handheld lands in No1, not No2. Hence:
  * player 1 = handheld + No1, player 2 = No2 -- but when nothing is in No2,
- * handheld and No1 are two players (handheld player 1, No1 player 2).
- * Port 1 is the second USB pad, for split screen; it is plugged in while
- * player 2 has a controller. The log names each change (`[NX] pads:`). Each gets its own port's rumble
- * (xbox_nx_pad_rumble): the Xbox's left, heavy motor as the low band, its
- * right, light motor as the high band, on both sides of the pad.
+ * handheld and No1 are two players (handheld player 1, No1 player 2). No3 and
+ * No4 are one more player each, and the players always follow each other: with
+ * nothing in handheld and No1, No2 is player 1 (nx_slots.h, nx_slots_test.c).
+ * The log names each change (`[NX] pads:`). Each player gets its own port's
+ * rumble (xbox_nx_pad_rumble): the Xbox's left, heavy motor as the low band,
+ * its right, light motor as the high band, on both sides of the pad.
  *
- * RECOMP_NX_JOYCON=single puts players 1 and 2 in single Joy-Con mode, so
- * the two detached Joy-Cons are one player each, held sideways:
+ * RECOMP_NX_JOYCON=single puts No1 to No4 in single Joy-Con mode, so
+ * detached Joy-Cons are one player each, held sideways:
  *
  *   Xbox            sideways Joy-Con (either side)
  *   A / B / X / Y   right / bottom / top / left face button (Nintendo's
@@ -51,15 +52,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "nx_slots.h"
 #include "xinput_nx.h"
-
-#define NX_PADS 2   /* players */
-#define NX_SRCS 3   /* slots: handheld, No1, No2 */
 
 static const HidNpadIdType s_src_id[NX_SRCS] = {
     HidNpadIdType_Handheld, HidNpadIdType_No1, HidNpadIdType_No2,
+    HidNpadIdType_No3, HidNpadIdType_No4,
 };
-static const char *const s_src_name[NX_SRCS] = { "handheld", "No1", "No2" };
+static const char *const s_src_name[NX_SRCS] = {
+    "handheld", "No1", "No2", "No3", "No4",
+};
 
 static PadState s_src[NX_SRCS];
 static int      s_ready;
@@ -79,8 +81,8 @@ static void nx_pad_init(void)
     padConfigureInput(NX_PADS, HidNpadStyleSet_NpadStandard);
     if (joycon && strcmp(joycon, "single") == 0) {
         hidSetNpadJoyHoldType(HidNpadJoyHoldType_Horizontal);
-        hidSetNpadJoyAssignmentModeSingleByDefault(HidNpadIdType_No1);
-        hidSetNpadJoyAssignmentModeSingleByDefault(HidNpadIdType_No2);
+        for (i = 1; i < NX_SRCS; i++)       /* No1 to No4 */
+            hidSetNpadJoyAssignmentModeSingleByDefault(s_src_id[i]);
     }
     for (i = 0; i < NX_SRCS; i++)
         padInitialize(&s_src[i], s_src_id[i]);
@@ -144,29 +146,16 @@ unsigned xbox_nx_menu_edges(void)
  * now (see the top of the file). Called with s_lock held. */
 static void nx_assign(unsigned mask[NX_PADS])
 {
-    static unsigned shown[NX_PADS] = { ~0u, ~0u };
+    static unsigned shown[NX_PADS] = { ~0u };
     unsigned on = 0;
     int i, p;
 
     for (i = 0; i < NX_SRCS; i++)
         if (hidGetNpadStyleSet(s_src_id[i]))
             on |= 1u << i;
-    if (on & 4u) {                      /* No2 present: the usual split */
-        mask[0] = on & 3u;
-        mask[1] = 4u;
-        if (!mask[0]) {                 /* only No2: it is player 1 */
-            mask[0] = 4u;
-            mask[1] = 0;
-        }
-    } else if ((on & 3u) == 3u) {       /* handheld and No1: two players */
-        mask[0] = 1u;
-        mask[1] = 2u;
-    } else {
-        mask[0] = on;
-        mask[1] = 0;
-    }
-    if (mask[0] != shown[0] || mask[1] != shown[1]) {
-        char line[96];
+    nx_players(on, mask);
+    if (memcmp(mask, shown, sizeof shown) != 0) {
+        char line[128];
         int n = snprintf(line, sizeof line, "  [NX] pads:");
         for (p = 0; p < NX_PADS; p++) {
             n += snprintf(line + n, sizeof line - n, " player %d =", p + 1);
@@ -180,8 +169,7 @@ static void nx_assign(unsigned mask[NX_PADS])
                 n += snprintf(line + n, sizeof line - n, ";");
         }
         fprintf(stderr, "%s\n", line);
-        shown[0] = mask[0];
-        shown[1] = mask[1];
+        memcpy(shown, mask, sizeof shown);
     }
 }
 
@@ -352,11 +340,7 @@ static int nx_rumble_refresh(NxRumbleTarget *t, int active)
 
 void xbox_nx_pad_rumble(unsigned port, uint16_t left, uint16_t right)
 {
-    static NxRumbleTarget targets[NX_SRCS] = {
-        { HidNpadIdType_Handheld, 0, 0, {{0}} },
-        { HidNpadIdType_No1,      0, 0, {{0}} },
-        { HidNpadIdType_No2,      0, 0, {{0}} },
-    };
+    static NxRumbleTarget targets[NX_SRCS];
     static int disabled = -1;
     HidVibrationDeviceHandle handles[2 * NX_SRCS];
     HidVibrationValue values[2 * NX_SRCS];
@@ -390,6 +374,7 @@ void xbox_nx_pad_rumble(unsigned port, uint16_t left, uint16_t right)
         int c;
         if (!(mask[port] & (1u << i)))
             continue;
+        targets[i].id = s_src_id[i];
         c = nx_rumble_refresh(&targets[i], 1);
         for (k = 0; k < c; k++) {
             handles[n] = targets[i].handles[k];
