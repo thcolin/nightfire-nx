@@ -725,22 +725,14 @@ static void ac97_arm_write_trap(void)
 
     if (!g_mcpx_memory || g_ac97_page)
         return;
-#if defined(__SWITCH__)
-    /* No fault to trap on Horizon: DirectSound, lifted with --mmio-sections
-     * DSOUND, writes the page through xbox_mmio_write, which applies the
-     * reset there. */
+#if !defined(_WIN32) && (defined(__SWITCH__) || !defined(__aarch64__))
+    /* No fault to trap on Horizon, no decoder for a POSIX x86-64 host's
+     * stores: DirectSound, lifted with --mmio-sections DSOUND, writes the page
+     * through xbox_mmio_write, which applies the reset there. */
     (void)old;
     g_ac97_page = (char *)g_mcpx_memory + AC97_NABM_OFFSET;
     fprintf(stderr, "  AC97: bus-master writes answered through the MMIO"
                     " accessors (channel reset completes on write)\n");
-    return;
-#endif
-#if !defined(_WIN32) && !defined(__aarch64__)
-    /* No POSIX decoder for this host's stores: a trapped write would be a
-     * fault nothing services. Leave the page writable. */
-    (void)old;
-    fprintf(stderr, "  AC97: bus-master write trap not available on this"
-                    " host; a channel reset will spin\n");
     return;
 #endif
     g_ac97_page = (char *)g_mcpx_memory + AC97_NABM_OFFSET;
@@ -855,8 +847,8 @@ extern bool apu_hook_handle_mmio_posix(void *ucv, uintptr_t fault_addr,
 /* POSIX: call from the title's SIGBUS/SIGSEGV handler (SA_SIGINFO) with its
  * ucontext_t * and si_addr; on 1, return from the handler and the thread
  * resumes after the emulated instruction. APU, then AC'97, then OHCI. Only
- * arm64 hosts have a decoder; elsewhere nothing is trapped and this returns
- * 0. */
+ * arm64 hosts have a decoder; elsewhere the models are reached through the
+ * accessors below, this returns 0 and a direct access is a crash. */
 int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
 {
 #if defined(__aarch64__) && !defined(__SWITCH__)

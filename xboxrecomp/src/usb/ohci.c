@@ -22,10 +22,9 @@
 /* Where the registers can be trapped. They are answered by faulting on the
  * aperture and decoding the instruction that touched it: the x86-64 decoder
  * under a Win32 VEH, or the A64 decoder under a POSIX SIGBUS/SIGSEGV
- * handler. Horizon has no fault signals: there the title's XPP code, lifted
- * with --mmio-sections XPP, reaches the model through xbox_OhciMmioRead/
- * Write instead. A host with none of these leaves the model off (see
- * xbox_OhciInit). */
+ * handler. Horizon has no fault signals and a POSIX x86-64 host no decoder:
+ * there the title's XPP code, lifted with --mmio-sections XPP, reaches the
+ * model through xbox_OhciMmioRead/Write instead. */
 #if defined(_WIN32)
 #  define OHCI_TRAP_WIN32 1
 #elif defined(__aarch64__) && !defined(__SWITCH__)
@@ -1428,16 +1427,6 @@ void xbox_OhciInit(void)
         s_first_port = portspec ? (unsigned)atoi(portspec) : (s_ndp >= 4 ? 2u : 0u);
         if (s_first_port >= s_ndp) s_first_port = s_ndp - 1u;
     }
-#if !defined(OHCI_TRAP_WIN32) && !defined(OHCI_TRAP_POSIX_A64) && !defined(__SWITCH__)
-    /* No decoder for this host's instructions, so a trapped access could not
-     * be answered. Leave the aperture as plain memory -- the title then sees
-     * no controller, exactly as with RECOMP_USB unset -- and say so. */
-    s_enabled = 0;
-    fprintf(stderr, "  OHCI: no trapped-MMIO decoder for this host; "
-                    "USB controllers disabled\n");
-    fflush(stderr);
-    return;
-#endif
 
     ohci_reset(&s_hc[0], XBOX_OHCI0_BASE, 0);
     ohci_reset(&s_hc[1], XBOX_OHCI1_BASE, 1);

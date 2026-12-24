@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-# 007: Nightfire (Xbox), static recompilation for macOS and the Switch.
+# 007: Nightfire (Xbox), static recompilation for the Switch, macOS and Linux.
 #
 # Two executables from the disc's two XBEs:
 #   nightfire          default.xbe  (gen/main, tools/lift.sh main)
@@ -30,6 +30,11 @@ endif()
 if(APPLE)
     list(APPEND NF_PLATFORM_SOURCES src/gl_context_cgl.c)
     find_library(NF_GL_LIB OpenGL REQUIRED)
+elseif(NOT NINTENDO_SWITCH)
+    list(APPEND NF_PLATFORM_SOURCES src/gl_context_surfaceless.c)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(EGL REQUIRED IMPORTED_TARGET egl)
+    set(NF_GL_LIB PkgConfig::EGL)
 endif()
 
 # nightfire_add_exe(<name> <main|driving>)
@@ -54,7 +59,7 @@ function(nightfire_add_exe name target)
         ${XBOXRECOMP_DIR}/src/kernel
         ${XBOXRECOMP_DIR}/src/d3d)
     target_link_libraries(${name} PRIVATE xboxrecomp)
-    if(APPLE)
+    if(NF_GL_LIB)
         target_link_libraries(${name} PRIVATE ${NF_GL_LIB})
     endif()
     # The lifted code's `if ((x == 0))` warns thousands of times.
@@ -64,6 +69,15 @@ function(nightfire_add_exe name target)
         target_compile_definitions(${name} PRIVATE NIGHTFIRE_DRIVING)
     endif()
 endfunction()
+
+# The lifted chunks are huge straight-line functions: -O2 keeps GCC's memory
+# and time per chunk sane; the code relies on wrapping integer arithmetic and
+# on type punning through guest memory.
+if(NOT APPLE)
+    file(GLOB NF_GEN_SOURCES "${NF_GEN_DIR}/main/*.c" "${NF_GEN_DIR}/driving/*.c")
+    set_source_files_properties(${NF_GEN_SOURCES} PROPERTIES
+        COMPILE_OPTIONS "-O2;-w;-fno-strict-aliasing;-fwrapv")
+endif()
 
 nightfire_add_exe(nightfire main)
 nightfire_add_exe(nightfire_driving driving)
@@ -79,12 +93,6 @@ if(NINTENDO_SWITCH)
         NAME "007 NightFire"
         AUTHOR "Electronic Arts / port"
         VERSION "1.0.0")
-    # The lifted chunks are huge straight-line functions: -O2 keeps GCC's
-    # memory and time per chunk sane; the code relies on wrapping integer
-    # arithmetic and on type punning through guest memory.
-    file(GLOB NF_SWITCH_GEN_SOURCES "${NF_GEN_DIR}/main/*.c" "${NF_GEN_DIR}/driving/*.c")
-    set_source_files_properties(${NF_SWITCH_GEN_SOURCES} PROPERTIES
-        COMPILE_OPTIONS "-O2;-w;-fno-strict-aliasing;-fwrapv")
     foreach(t nightfire nightfire_driving)
         # switch-sdl2's GL path is EGL on switch-mesa; gl_context_egl.c too.
         target_link_libraries(${t} PRIVATE EGL glapi drm_nouveau nx m)

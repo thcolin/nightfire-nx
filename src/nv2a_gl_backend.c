@@ -60,6 +60,9 @@
  *
  * Everything runs on the NV2A poll thread, one call at a time.
  */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE   /* glibc declares dladdr/Dl_info (RECOMP_GPUBE_WATCH) only under it */
+#endif
 #include <math.h>
 #include <stdarg.h>
 #include <stddef.h>

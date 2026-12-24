@@ -95,7 +95,7 @@ To use less memory, add `-e JOBS=4` right after `docker run`; the default is 6 j
 `switch-sdl2`, `switch-mesa`), CMake and Ninja on your machine, `switch/build.sh` runs without Docker.
 
 <details>
-<summary><b>On a Mac, without a Switch</b></summary>
+<summary><b>On a Mac or on Linux, without a Switch</b></summary>
 
 The same code runs on macOS, with SDL2 and the system's OpenGL. Do step 1 above first, then from the repository:
 
@@ -104,6 +104,10 @@ brew install cmake ninja pkgconf sdl2 libepoxy openssl
 cmake -S . -B build-mac -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build-mac
 build-mac/nightfire
 ```
+
+On Linux x86-64, run the same `cmake` line with `-B build-linux -DCMAKE_C_COMPILER=clang`; `linux/Dockerfile` is an
+image with the packages it needs. The game draws with Mesa's EGL, without a display server. Only runs without a window,
+`RECOMP_HEADLESS=1 build-linux/nightfire`, have been tested there.
 
 </details>
 
