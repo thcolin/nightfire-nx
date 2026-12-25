@@ -68,16 +68,6 @@ static int hud_joins(HudBox a, HudBox b, float gap, int one_tex)
         && b.x0 <= a.x1 && a.x0 <= b.x1 && b.y0 <= a.y1 && a.y0 <= b.y1;
 }
 
-/* From one draw to another, or from one view to another: what touches, of about
- * the same height and 100 pixels at most. Not the scope with the health beside
- * it, the black sides of two players' scopes, a name passing by the radar. */
-static int hud_continues(HudBox a, HudBox b, int one_tex)
-{
-    float h = a.y1 - a.y0, k = b.y1 - b.y0;
-    return fmaxf(h, k) <= 100.0f && (one_tex || fminf(h, k) >= fmaxf(h, k) * 0.5f)
-        && hud_joins(a, b, 2.0f, one_tex);
-}
-
 /* The view b is in; the whole surface for what lies over several (the clock
  * between them, the pause menu). */
 static HudBox hud_view(const HudFrame *f, HudBox b)
@@ -98,6 +88,19 @@ static int hud_bar(HudBox b, HudBox v)
 static int hud_centred(HudBox b, HudBox v)
 {
     return fabsf((b.x0 - v.x0) - (v.x1 - b.x1)) <= 8.0f;
+}
+
+/* a and b are of one element of view v, from one draw to another or over the
+ * border of two views: they touch, or make a centred line together (two words
+ * of a message), of about the same height and 100 pixels at most. Not the scope
+ * with the health beside it, the black sides of two players' scopes, a name
+ * passing by the radar. */
+static int hud_continues(HudBox a, HudBox b, HudBox v, int one_tex)
+{
+    float h = a.y1 - a.y0, k = b.y1 - b.y0;
+    return fmaxf(h, k) <= 100.0f && (one_tex || fminf(h, k) >= fmaxf(h, k) * 0.5f)
+        && (hud_joins(a, b, 2.0f, one_tex)
+            || (hud_joins(a, b, 16.0f, 0) && hud_centred(hud_union(a, b), v)));
 }
 
 static float hud_clamp(float x)
@@ -161,7 +164,7 @@ static float hud_place(HudFrame *f, HudBox b, HudBox v, uint32_t tex)
         return hud_anchor(b, v);
     }
     for (i = 0; i < n && !r; i++)
-        if (!memcmp(&cur[i].view, &v, sizeof v) && hud_continues(cur[i].box, b, cur[i].tex == tex))
+        if (!memcmp(&cur[i].view, &v, sizeof v) && hud_continues(cur[i].box, b, v, cur[i].tex == tex))
             r = &cur[i];
     if (!r) {
         if (n == HUD_RUNS)
@@ -172,7 +175,7 @@ static float hud_place(HudFrame *f, HudBox b, HudBox v, uint32_t tex)
     }
     b = r->box = hud_union(r->box, b);
     for (i = 0; i < f->n[!f->now]; i++)
-        if (!memcmp(&prev[i].view, &v, sizeof v) && hud_continues(prev[i].box, b, prev[i].tex == tex))
+        if (!memcmp(&prev[i].view, &v, sizeof v) && hud_continues(prev[i].box, b, v, prev[i].tex == tex))
             b = hud_union(prev[i].box, b);
     return r->at = hud_anchor(b, v);
 }
@@ -210,7 +213,7 @@ static void hud_squeeze(HudFrame *f, float *v, uint32_t stride, uint32_t n, uint
     for (i = 0; i < pieces; i++) {
         HudBox b = hud_box(v + i * piece * stride, stride, piece), in = hud_view(f, b);
         for (r = runs - 1; r >= 0; r--)
-            if (memcmp(&view[r], &in, sizeof in) ? hud_continues(run[r], b, 1)
+            if (memcmp(&view[r], &in, sizeof in) ? hud_continues(run[r], b, view[r], 1)
                                                  : hud_joins(run[r], b, 10.0f, 1))
                 break;
         if (r >= 0)

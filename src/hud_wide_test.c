@@ -118,6 +118,16 @@ int main(void)
         DRAW("first part", 245, 305, { 220, 300, 300, 313 });
         DRAW("second part", 306.5f, 395, { 302, 300, 420, 313 });
     }
+    for (k = 0; k < 3; k++) {
+        frame(k ? NULL : "two words in two draws, from the second frame on", 640, 480);
+        if (k) {
+            DRAW("first word", 245, 305, { 220, 300, 300, 313 });
+            DRAW("second word", 315.5f, 395, { 314, 300, 420, 313 });
+        } else {
+            hud_place(&g, (HudBox){ 220, 300, 300, 313 }, (HudBox){ 0, 0, 640, 480 }, 1);
+            hud_place(&g, (HudBox){ 314, 300, 420, 313 }, (HudBox){ 0, 0, 640, 480 }, 2);
+        }
+    }
     for (k = 0; k < 2; k++) {
         frame(k ? NULL : "the objective's frame in two draws", 640, 480);
         if (k) {
