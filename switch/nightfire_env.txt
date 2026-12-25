@@ -21,6 +21,13 @@ RECOMP_LANGUAGE=4
 # the console.
 #NF_MODE=enhanced
 
+# Widescreen: the game draws its world for a 16:9 screen, as the console's own
+# setting asked of it. Menus and movies of the main game stay 4:3, between
+# black bars. Not tried on the Switch yet: more is drawn (1 to 3% more work a
+# picture in The Exchange, about 12% with four players, on a PC), so the
+# missions on foot can slow down. Unset: 4:3.
+#RECOMP_DISPLAY_ASPECT=16:9
+
 # The missions on foot, the menus and the split screen (default.xbe) take one
 # logic step per picture: under 50 pictures a second they slow down with them.
 # N over 1: up to N steps per picture, so that they keep their speed. The log

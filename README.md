@@ -171,10 +171,16 @@ frame counter, and can force the clocks.
 |---|---|
 | `RECOMP_LANGUAGE` | 1 English, 2 Japanese, 3 German, **4 French (default)**, 5 Spanish, 6 Italian |
 | `RECOMP_FPS_OVERLAY=0` | no frame counter |
+| `RECOMP_DISPLAY_ASPECT=16:9` | widescreen, see below. Off by default, not tried on a console yet |
 | `NF_CATCH_UP=2` | up to 2 game steps per frame, so that the missions on foot keep their speed under 50 fps. Off by default, not tried on a console yet |
 | `RECOMP_PAD_LAYOUT=position` | face buttons placed as on an Xbox pad, not by name |
 | `RECOMP_NX_JOYCON=single` | one detached Joy-Con per player, held sideways, with its one stick |
 | `RECOMP_RUMBLE=0` | no rumble |
+
+In widescreen you see more of the world on both sides, in the missions and the split screen. The menus and the movies of
+the main game stay 4:3, between black bars. On the PC it was tested on, the thread that sets the pace took 1 to 3% longer
+per frame in The Exchange and about 12% longer with four players, so expect the missions on foot to slow down a little more.
+It does nothing on macOS, where the window is always 4:3.
 
 The clocks are left to sys-clk unless you force them, here or in the − menu.
 
