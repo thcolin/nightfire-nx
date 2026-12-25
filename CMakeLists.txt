@@ -48,6 +48,7 @@ function(nightfire_add_exe name target)
         src/main.c
         src/recomp_manual.c
         src/manual_${target}.c
+        src/record.c
         src/nightfire_stubs.c
         src/nv2a_gl_backend.c
         ${NF_PLATFORM_SOURCES}
@@ -67,8 +68,10 @@ function(nightfire_add_exe name target)
                            -Wno-unused-variable -Wno-unused-label)
     if(target STREQUAL "driving")
         target_compile_definitions(${name} PRIVATE NIGHTFIRE_DRIVING)
-    else()
-        target_sources(${name} PRIVATE src/record.c)
+        if(NOT APPLE)   # record.c between the title and its sound library
+            target_link_options(${name} PRIVATE "LINKER:--wrap=sub_0013CC00"
+                                "LINKER:--wrap=sub_0013C740" "LINKER:--wrap=sub_0013C160")
+        endif()
     endif()
 endfunction()
 

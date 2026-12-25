@@ -35,13 +35,14 @@ RECOMP_LANGUAGE=4
 # Not tried on the Switch yet.
 #NF_CATCH_UP=2
 
-# Records the menus and the missions on foot, to play them again as a test
-# (src/record.c): what the controllers did at each logic step, and where the
-# player was. One file for each start of nightfire.nro, NAME.000, NAME.001...,
-# never overwritten, 4 to 8 MB an hour, written twice a second by a thread of
-# its own. The driving missions are not recorded. To play one again: NF_REPLAY
-# with that file, from the same saves and with the same settings: keep a copy
-# of .local/ (the saves) from before the first one. Not tried on the Switch
+# Records the game, to play it again as a test (src/record.c): what the
+# controllers did at each logic step, and where the player was. One file for
+# each start, NAME.000, NAME.001..., never overwritten: the driving missions
+# are a program of their own, so going into one and coming back makes two more.
+# 4 to 8 MB an hour on foot, 12 driving, written twice a second by a thread of
+# its own. To play one again: NF_REPLAY with that file, from the same saves and
+# with the same settings; keep a copy of .local/ (the saves) from before the
+# first one. tools/replay.py plays them all on Linux. Not tried on the Switch
 # yet.
 #NF_RECORD=/switch/nightfire/run
 #NF_REPLAY=/switch/nightfire/run.000

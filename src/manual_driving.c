@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "nightfire.h"
 #include "recomp_types.h"
 #include "recomp_funcs.h"
 
@@ -127,6 +128,7 @@ extern void sub_00117D80_gen(void);
 void sub_00117D80(void)
 {
     sub_00117D80_gen();
+    nf_record_start();
     if (!nf_enhanced() || !getenv("NF_PAL60"))
         return;
     if (MEM32(0x243540) == 2)
@@ -599,6 +601,5 @@ void sub_0014B520(void)
 
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
-    (void)xbox_va;
-    return (recomp_func_t)0;
+    return nf_record_hook(xbox_va);
 }

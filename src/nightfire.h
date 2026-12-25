@@ -4,6 +4,7 @@
 #define NIGHTFIRE_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 /* platform_*.c: the executable's folder (and on the Switch, the settings
  * file read into the environment), then starting the other image. */
@@ -54,13 +55,17 @@ int nf_enhanced(void);
 int nf_wide(void);
 int nf_title_wide(void);
 
-/* record.c, main game only: NF_RECORD and NF_REPLAY. nf_replay_step opens each
+/* record.c: NF_RECORD and NF_REPLAY. In the main game nf_replay_step opens each
  * logic step (-1: no replay, 1: the recorded step had no picture, 0: it had
  * one); nf_replay_present follows Present; nf_record_step runs the title's own
- * reading of the controllers. */
+ * reading of the controllers. In the driving one nf_record_start comes before
+ * the title's loop, nf_record_hook gives what replaces the function at va, if
+ * anything does. nf_record_end comes before the other program takes over. */
 int nf_replay_step(void);
 void nf_replay_present(void);
 void nf_record_step(int no_picture, void (*commands)(void));
-void nf_record_flush(void);
+void nf_record_start(void);
+void (*nf_record_hook(uint32_t va))(void);
+void nf_record_end(void);
 
 #endif
