@@ -173,6 +173,7 @@ frame counter, and can force the clocks.
 | `RECOMP_FPS_OVERLAY=0` | no frame counter |
 | `RECOMP_DISPLAY_ASPECT=16:9` | widescreen, see below. Off by default, not tried on a console yet |
 | `NF_CATCH_UP=2` | up to 2 game steps per frame, so that the missions on foot keep their speed under 50 fps. Off by default, not tried on a console yet |
+| `NF_RECORD=/switch/nightfire/run` | records the menus and the missions on foot as you play them, in `run.000`, `run.001`..., one file per start. `NF_REPLAY` plays one again, checked step for step in the Linux build. Off by default, not tried on a console yet |
 | `RECOMP_PAD_LAYOUT=position` | face buttons placed as on an Xbox pad, not by name |
 | `RECOMP_NX_JOYCON=single` | one detached Joy-Con per player, held sideways, with its one stick |
 | `RECOMP_RUMBLE=0` | no rumble |
@@ -198,6 +199,7 @@ overwrites it. Open an [issue](../../issues) with it.
 |---|---|
 | `src/manual_main.c`, `src/manual_driving.c` | functions of the game rewritten by hand |
 | `config/seeds/` | entry points the disassembler cannot find alone |
+| `src/record.c`, `tools/record.py` | a game recorded and played again, and where two recordings part |
 | `tools/prof_report.py` | reads the console's sampling profiler (`RECOMP_NX_PROFILE=1`) |
 | `switch/build.sh` | the Switch build, and the layout of the SD card |
 

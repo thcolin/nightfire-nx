@@ -416,6 +416,9 @@ void xbox_relaunch(const char *xbe, const char *path, const uint8_t *page, size_
         unsetenv("RECOMP_HEAP_RECLAIM");
 
     snprintf(prog, sizeof prog, "%s/%s", g_exe_dir, target);
+#ifndef NIGHTFIRE_DRIVING
+    nf_record_flush();
+#endif
     fprintf(stderr, "[HANDOFF] %s -> %s\n", xbe, prog);
     fflush(stderr);
     nf_platform_exec(prog);

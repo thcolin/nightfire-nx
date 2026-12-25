@@ -54,4 +54,13 @@ int nf_enhanced(void);
 int nf_wide(void);
 int nf_title_wide(void);
 
+/* record.c, main game only: NF_RECORD and NF_REPLAY. nf_replay_step opens each
+ * logic step (-1: no replay, 1: the recorded step had no picture, 0: it had
+ * one); nf_replay_present follows Present; nf_record_step runs the title's own
+ * reading of the controllers. */
+int nf_replay_step(void);
+void nf_replay_present(void);
+void nf_record_step(int no_picture, void (*commands)(void));
+void nf_record_flush(void);
+
 #endif

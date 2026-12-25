@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "nightfire.h"
 #include "recomp_types.h"
 #include "recomp_funcs.h"
 
@@ -325,6 +326,7 @@ void sub_00103730(void)
     t = xbox_HostNowNs();
     sub_00103730_gen();
     s_present_ns += xbox_HostNowNs() - t;
+    nf_replay_present();
     if (waits) {
         fence = MEM32(dev + 0x2124 + (MEM32(dev + 0x2C10) & 1) * 4);
         if (fence) {
@@ -1162,6 +1164,7 @@ static void menu_pointer(void)
 }
 
 extern void sub_000DE720_gen(void);
+static int s_no_picture;         /* catch_up's answer for this logic step */
 
 /* A front-end menu is open (the main menu, mission select, options: use count
  * 5; a mission's own windows count 3). */
@@ -1180,7 +1183,7 @@ void sub_000DE720(void)
     int k, zoom;
     const char *skip = NULL;
 
-    sub_000DE720_gen();
+    nf_record_step(s_no_picture, sub_000DE720_gen);
     if (!nf_enhanced())
         return;
     /* One key on both +pause and +menu_back (Esc in mkb.ini): back in the
@@ -1393,6 +1396,7 @@ static int catch_up(void)
     static int max = -1, late, row;
     static uint32_t vblank;
     uint32_t now = xbox_VblankCount(), depth = MEM16(0x17BFE8);
+    int replay = nf_replay_step();                   /* record.c */
 
     if (max < 0) {
         const char *e = getenv("NF_CATCH_UP");
@@ -1400,9 +1404,11 @@ static int catch_up(void)
     }
     late += (int)(now - vblank) - 1;                 /* this step pays for one */
     vblank = now;
+    if (!replay)                                     /* recorded with a picture */
+        return 0;
     /* One vblank behind is the jitter of a game on time. State 2: playing,
      * menus included (sub_0006ACA0's stack of states). */
-    if (late < 2 || row >= max - 1 || !depth || MEM32(0x17BFEC + depth * 4) != 2) {
+    if (replay < 0 && (late < 2 || row >= max - 1 || !depth || MEM32(0x17BFEC + depth * 4) != 2)) {
         row = 0;
         late = late > max ? max : late < -2 ? -2 : late;
         return 0;
@@ -1445,7 +1451,8 @@ void sub_0006CF50(void)
 #ifdef __SWITCH__
     hold_pads();
 #endif
-    steps_report(!catch_up());
+    s_no_picture = catch_up();
+    steps_report(!s_no_picture);
     sub_0006CF50_gen();
     if (!nf_enhanced())
         return;

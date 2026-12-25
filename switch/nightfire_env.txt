@@ -35,6 +35,17 @@ RECOMP_LANGUAGE=4
 # Not tried on the Switch yet.
 #NF_CATCH_UP=2
 
+# Records the menus and the missions on foot, to play them again as a test
+# (src/record.c): what the controllers did at each logic step, and where the
+# player was. One file for each start of nightfire.nro, NAME.000, NAME.001...,
+# never overwritten, 4 to 8 MB an hour, written twice a second by a thread of
+# its own. The driving missions are not recorded. To play one again: NF_REPLAY
+# with that file, from the same saves and with the same settings: keep a copy
+# of .local/ (the saves) from before the first one. Not tried on the Switch
+# yet.
+#NF_RECORD=/switch/nightfire/run
+#NF_REPLAY=/switch/nightfire/run.000
+
 # Clocks, MHz (the hardware's closest rate not above it; the system's when
 # unset; the old ones come back on exit). Docked rates, in both modes: more
 # heat and battery handheld. A running sys-clk / Horizon OC wins unless

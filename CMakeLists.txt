@@ -67,6 +67,8 @@ function(nightfire_add_exe name target)
                            -Wno-unused-variable -Wno-unused-label)
     if(target STREQUAL "driving")
         target_compile_definitions(${name} PRIVATE NIGHTFIRE_DRIVING)
+    else()
+        target_sources(${name} PRIVATE src/record.c)
     endif()
 endfunction()
 
