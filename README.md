@@ -200,6 +200,7 @@ overwrites it. Open an [issue](../../issues) with it.
 | `src/manual_main.c`, `src/manual_driving.c` | functions of the game rewritten by hand |
 | `config/seeds/` | entry points the disassembler cannot find alone |
 | `src/record.c`, `tools/record.py` | a game recorded and played again, and where two recordings part |
+| `tools/replay.py` | plays a folder of recordings again in the Linux build, and says which went the same |
 | `tools/prof_report.py` | reads the console's sampling profiler (`RECOMP_NX_PROFILE=1`) |
 | `switch/build.sh` | the Switch build, and the layout of the SD card |
 
