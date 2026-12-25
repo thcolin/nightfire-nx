@@ -803,43 +803,6 @@ static void pads(void)
  * other of "Speech", "NIS" and "Ambience". */
 static uint32_t s_stream;       /* the words of the one that runs, or 0 */
 
-#ifndef __APPLE__       /* its linker has no --wrap */
-/* The linker puts __wrap_ in place of these of the library (CMakeLists.txt):
- * the title calls them straight, no pointer to answer for. */
-void __real_sub_0013CC00(void);
-void __real_sub_0013C740(void);
-void __real_sub_0013C160(void);
-
-/* A piece the recording had played is freed as soon as the title hears of it:
- * the library must be done with it here too. */
-static void wait_played(uint32_t handle, uint32_t left)
-{
-    uint32_t report, now;
-    int ms;
-
-    for (ms = 0; ms < 5000; ms++) {
-        PUSH32(g_esp, 0x1227D8u);
-        sub_0013B950();                 /* the library's lock */
-        g_esp -= 12;
-        report = g_esp;
-        PUSH32(g_esp, report);
-        PUSH32(g_esp, handle);
-        PUSH32(g_esp, 0x12282Eu);
-        __real_sub_0013C740();
-        now = MEM32(report);
-        g_esp += 8 + 12;
-        PUSH32(g_esp, 0x12284Bu);
-        sub_0013B970();
-        if (now <= left)
-            return;
-        usleep(1000);
-    }
-    fprintf(stderr, "[REPLAY] tic %u: a stream keeps %u pieces, recorded %u\n", MEM32(CLOCK), now, left);
-}
-#else
-#define wait_played(handle, left) ((void)0)
-#endif
-
 /* A scene passed with A is run to its end in one turn, the sounds every fourth
  * tic: a record for each. */
 static void sounds(void)
@@ -877,9 +840,6 @@ static void stream(void)
     }
     speech = (MEM8(bus + 0x30) | 0x20) != 'm';
     s_stream = W_STREAMS + 2 * speech;
-    if (s_file && !s_alone && (int32_t)MEM32(at + 0x44) >= 0)
-        wait_played(MEM32(at + 0x44), s_step[s_stream]);
-    g_ecx = sound;
     sub_00122580();
     s_stream = 0;
     w = W_STREAMED + 2 * speech;
@@ -887,7 +847,13 @@ static void stream(void)
     s_words[w + 1] = MEM16(at + 0x60);
 }
 
-#ifndef __APPLE__
+#ifndef __APPLE__       /* its linker has no --wrap */
+/* The linker puts these in place of the library's (CMakeLists.txt): the title
+ * calls it straight, no pointer to answer for. */
+void __real_sub_0013CC00(void);
+void __real_sub_0013C740(void);
+void __real_sub_0013C160(void);
+
 void __wrap_sub_0013CC00(void)          /* (sound): 1 when it has ended */
 {
     uint32_t w = W_VOICES + s_voice / 32, bit = 1u << s_voice % 32;

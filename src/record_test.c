@@ -155,8 +155,6 @@ void sub_00051650(void)
     g_esp += 4;
 }
 void __real_sub_0013CC00(void) { g_eax = outside() % 2; g_esp += 4; }
-void sub_0013B950(void) { g_esp += 4; }
-void sub_0013B970(void) { g_esp += 4; }
 void __real_sub_0013C740(void) { MEM32(MEM32(g_esp + 8)) = outside() % 3; g_esp += 4; }
 void __real_sub_0013C160(void) { g_eax = outside() % 9 ? 0x100 : 0xFFFFFFFFu; g_esp += 4; }
 void sub_00122580(void)
