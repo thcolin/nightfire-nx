@@ -852,6 +852,14 @@ static float display_squeeze(void)
     return sq;
 }
 
+/* Both modes: the title's own widescreen flag, for the GL back end. From the
+ * console's setting at start-up, then from "Widescreen" in AV Options
+ * (sub_00081DD0) and from the page the driving image hands back (+0x970). */
+int nf_title_wide(void)
+{
+    return MEM32(0x1F6610) != 0;
+}
+
 /* Ultrawide (enhanced, RECOMP_DISPLAY_ASPECT wider than 16:9): the shape of
  * the picture, else 0. */
 static float display_ultrawide(void)

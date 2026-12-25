@@ -49,4 +49,10 @@ const char *nf_cache_dir(void);
 
 int nf_enhanced(void);
 
+/* RECOMP_DISPLAY_ASPECT=16:9 (main.c), and whether the title draws for a
+ * widescreen TV now (manual_*.c: the console's setting, which the main game's
+ * AV Options can change). */
+int nf_wide(void);
+int nf_title_wide(void);
+
 #endif

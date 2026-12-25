@@ -310,6 +310,23 @@ int nf_enhanced(void)
     return s;
 }
 
+/* RECOMP_DISPLAY_ASPECT=16:9: the console says widescreen, the title draws for
+ * it, and the GL back end shows its frames at that shape. In both modes. Not
+ * where the SDL window shows them, at 4:3 only (fb_present_sdl.c): macOS, and
+ * the CPU rasteriser. */
+int nf_wide(void)
+{
+    static int s = -1;
+    if (s < 0) {
+        const char *a = getenv("RECOMP_DISPLAY_ASPECT"), *gb = getenv("RECOMP_GPU_BACKEND");
+        s = a && strcmp(a, "16:9") == 0 && !(gb && *gb == '0');
+#ifdef __APPLE__
+        s = 0;
+#endif
+    }
+    return s;
+}
+
 static void nf_default(const char *name, const char *value)
 {
     setenv(name, value, 0);
@@ -324,6 +341,8 @@ static void nf_setup(void)
     nf_default("RECOMP_CONSOLE_REGION", nf_disc_is_pal() ? "pal" : "ntsc");
     /* French, the dashboard language the game starts in (XC_LANGUAGE). */
     nf_default("RECOMP_LANGUAGE", "4");
+    if (nf_wide())
+        nf_default("RECOMP_VIDEO_FLAGS", "0x10000");    /* XC_VIDEO: widescreen */
     nf_default("RECOMP_AC97_READY", "1");
     nf_default("RECOMP_WATCHDOG_SECS", "60");
     nf_default("RECOMP_PB_EXEC", "1");

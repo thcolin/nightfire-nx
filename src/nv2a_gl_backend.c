@@ -46,8 +46,9 @@
  *     screen through xbox_FramebufferWindowSetGpu's shared DXGI texture; here
  *     the window shows guest memory, which is at the title's size whatever is
  *     drawn. Everything is drawn at the title's size.
- *   - The widescreen HUD squeeze and menu boxes (RECOMP_DISPLAY_ASPECT,
- *     nf_backend_menu_box), which belong to the enhanced PC game's window.
+ *   - Wider than 16:9, and the menu boxes the title gives for it
+ *     (nf_backend_menu_box): RECOMP_DISPLAY_ASPECT=16:9 is the only other
+ *     shape here, and hud_wide.h finds a menu by its frame.
  *   - RECOMP_GPUBE_ANISO, also the enhanced game's, and an extension in 4.1.
  *   - RECOMP_GPUBE_VSH_CHECK, which ran the vertex programs in a compute
  *     shader to compare them with the CPU interpreter.
@@ -81,6 +82,9 @@
 #endif
 
 #include "nightfire.h"
+#ifndef NIGHTFIRE_DRIVING
+#include "hud_wide.h"
+#endif
 #include "nv2a_backend.h"
 #include "nv2a_vsh_interp.h"  /* the interpreter the GPU programs transcribe */
 #include "d3d8_swizzle.h"     /* the executor's own swizzle, expand and DXT helpers */
@@ -4744,7 +4748,7 @@ typedef struct {
  * uniform blocks, those that changed since the last such draw or whose copy
  * went with the buffer's old storage. Most draws of a level change the
  * program's constants alone. */
-static int prog_put(const Nv2aProgramBatch *pb, uint32_t vbytes, const Consts *k,
+static int prog_put(const Nv2aProgramBatch *pb, const float *in, uint32_t vbytes, const Consts *k,
                     const FullConsts *f, const ProgConsts *pc, uint32_t *voff, uint32_t *ioff)
 {
     static struct { uint32_t off, gen; } at[3];     /* by binding; gen 0: none */
@@ -4775,7 +4779,7 @@ static int prog_put(const Nv2aProgramBatch *pb, uint32_t vbytes, const Consts *k
         uint32_t n = 0, of[3];
         gen = s_db.gen;
         if (first && vbytes)
-            p[n++] = (Piece){ pb->inputs, vbytes, vbytes / pb->vertex_count, 0 };
+            p[n++] = (Piece){ in, vbytes, vbytes / pb->vertex_count, 0 };
         if (first && !pb->points)
             p[n++] = (Piece){ pb->indices, pb->index_count * 4u, 16, 0 };
         for (i = 0; i < 3; i++) {
@@ -4807,6 +4811,87 @@ static int prog_put(const Nv2aProgramBatch *pb, uint32_t vbytes, const Consts *k
     ub_bind(UB_F, s_db.buf, at[UB_F].off, sizeof *f);
     ub_bind(UB_P, s_db.buf, at[UB_P].off, UP_C + sizeof *pc);
     return 1;
+}
+
+/* RECOMP_DISPLAY_ASPECT=16:9 (nf_wide): the title draws for a widescreen TV,
+ * a 16:9 picture squeezed into its 640x480, and each frame is shown at the
+ * shape it was drawn for (be_present). The driving image draws everything for
+ * it, movies, loading screens and HUD included. The main game only its world:
+ * a frame without one, menus, a movie, a loading screen, is shown at 4:3 as it
+ * is; over a world the HUD is squeezed back (hud_wide.h). */
+static int s_wide;              /* the title draws for 16:9: read at each flip */
+static int s_world;             /* the world drawn on the shown surface this frame */
+static int s_show_wide;         /* the flipped frame is a 16:9 one */
+
+static void wide_flip(void)
+{
+    int was = s_show_wide;
+    if (!nf_wide())
+        return;
+#ifdef NIGHTFIRE_DRIVING
+    s_world = 1;
+#endif
+    s_show_wide = s_wide && s_world;
+    if (s_show_wide != was)
+        glog("[GPUBE] frame %u: shown at %s\n", s_frame, s_show_wide ? "16:9" : "4:3");
+    s_world = 0;
+    s_wide = nf_title_wide();
+}
+
+/* pb's inputs, the HUD's squeezed. The world comes through the title's own
+ * programs, 11 instructions and more; HUD and menus through D3D's for vertices
+ * already in pixels, 5 instructions, v0 the position, z 0. */
+static const float *hud_inputs(const Nv2aSurface *s, const Nv2aBatch *b)
+{
+    const Nv2aProgramBatch *pb = b->program;
+#ifndef NIGHTFIRE_DRIVING
+    const Nv2aRenderState *rs = b->state;
+    static HudFrame hud;
+    static uint32_t frame;
+    static float *buf;
+    static size_t cap;
+    uint32_t n = 0, m, i;
+    size_t need;
+
+    if (SURF_SWZ(s) || s->width != 640 || s->height != 480)
+        return pb->inputs;
+    if (pb->length >= 10) {
+        /* The window clip is the player's view. */
+        uint32_t w = rs->window_clip ? rs->window_x1 - rs->window_x0 : 640;
+        uint32_t h = rs->window_clip ? rs->window_y1 - rs->window_y0 : 480;
+        hud.vw = w == 320 ? 320.0f : HUD_W;
+        hud.vh = h == 240 ? 240.0f : HUD_H;
+        s_world = 1;
+        return pb->inputs;
+    }
+    if (!s_world || pb->points || pb->length != 5 || !(pb->input_mask & 1))
+        return pb->inputs;
+    for (m = pb->input_mask; m; m &= m - 1)
+        n += 4;
+    for (i = 0; i < pb->vertex_count; i++)
+        if (pb->inputs[(size_t)i * n + 2] != 0.0f)
+            return pb->inputs;
+    need = (size_t)pb->vertex_count * n;
+    if (cap < need) {
+        float *grown = (float *)realloc(buf, need * sizeof *buf);
+        if (!grown)
+            return pb->inputs;
+        buf = grown;
+        cap = need;
+    }
+    memcpy(buf, pb->inputs, need * sizeof *buf);
+    if (frame != s_frame) {
+        frame = s_frame;
+        hud_flip(&hud);
+    }
+    hud_squeeze(&hud, buf, n, pb->vertex_count,
+                pb->index_count * 4 == pb->vertex_count * 6 ? 4 : pb->vertex_count,
+                b->stage_valid & 1 ? b->stage[0].offset : 0);
+    return buf;
+#else
+    (void)s;
+    return pb->inputs;
+#endif
 }
 
 static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
@@ -4868,7 +4953,8 @@ static void draw_program(const Nv2aSurface *s, const Nv2aBatch *b)
             xbox_swizzle_masks(src->w, src->h, &pc.sf[2], &pc.sf[3]);
         tex_bind(UNIT_STREAM, GL_TEXTURE_2D, src->tex);
     }
-    if (!prog_put(pb, pb->vertex_count * (uint32_t)p->stride, &k, &f, &pc, &voff, &ioff))
+    if (!prog_put(pb, s_wide ? hud_inputs(s, b) : pb->inputs,
+                  pb->vertex_count * (uint32_t)p->stride, &k, &f, &pc, &voff, &ioff))
         return;
     if (elt != s_db.buf)
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, elt = s_db.buf);
@@ -5239,6 +5325,7 @@ static void be_flip(void)
     /* Read the surface in again on the next draw: between frames the CPU
      * may write it (image blits, a title clearing it by hand). */
     s_cur_rt = NULL;
+    wide_flip();
     s_frame++;
     s_epoch++;
     s_tm.frames++;
@@ -5275,10 +5362,10 @@ static void be_sync(void)
  * Where the platform gives the context a window (nf_gl_window: the Switch's
  * default NWindow), the surface the title flipped to is shown here, right
  * after be_flip has written it to guest memory: drawn as one textured quad
- * to the default framebuffer, 4:3 and as large as the window allows, black
- * around it (not glBlitFramebuffer, which Switch Mesa misplaces), then the
- * overlay (xboxrecomp video/overlay.c) over the 640x480 picture, then
- * nf_gl_swap. A surface drawn this frame is shown from its texture; any
+ * to the default framebuffer, 4:3 or 16:9 (wide_flip) and as large as the
+ * window allows, black around it (not glBlitFramebuffer, which Switch Mesa
+ * misplaces), then the overlay (xboxrecomp video/overlay.c) over the 640x480
+ * picture, then nf_gl_swap. A surface drawn this frame is shown from its texture; any
  * other is read from guest memory -- what the CPU wrote, or nothing yet. A
  * 2x-wide anti-aliased surface is filtered down by the quad. */
 void xbox_FramebufferWindowSetPresenter(void (*fn)(uint32_t fb_va, uint32_t pitch));
@@ -5390,7 +5477,7 @@ static void be_present(uint32_t fb_va, uint32_t pitch)
 {
     static double t_fps, fps;
     static uint32_t flips;
-    float box[4], ax, ay;
+    float box[4], ax, ay, shape = s_show_wide ? 16.0f / 9.0f : 4.0f / 3.0f;
     int sw, sh;
     GLuint tex;
     double now;
@@ -5432,9 +5519,9 @@ static void be_present(uint32_t fb_va, uint32_t pitch)
     }
     tex = show_tex(fb_va, pitch);
 
-    /* 4:3, as large as fits, centred. */
-    ax = (float)sh * 4.0f / 3.0f <= (float)sw ? (float)sh * 4.0f / 3.0f / (float)sw : 1.0f;
-    ay = (float)sw * 3.0f / 4.0f < (float)sh ? (float)sw * 3.0f / 4.0f / (float)sh : 1.0f;
+    /* As large as fits, centred. */
+    ax = (float)sh * shape <= (float)sw ? (float)sh * shape / (float)sw : 1.0f;
+    ay = (float)sw / shape < (float)sh ? (float)sw / shape / (float)sh : 1.0f;
     box[0] = -ax; box[1] = -ay; box[2] = ax; box[3] = ay;
 
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);

@@ -212,6 +212,14 @@ int xbox_FramebufferWindowPointer(int *x, int *y);   /* xboxrecomp video_player.
 void mkb_pointer_show(void);                         /* xboxrecomp mkb_input.h */
 int mkb_pointer_click(void);
 
+/* Both modes: the display object's widescreen byte (sub_0007CFB0, from the
+ * console's setting or the main game's flag), for the GL back end. */
+int nf_title_wide(void)
+{
+    uint32_t d = MEM32(0x1EBFF4);
+    return d && MEM8(d + 0x4C) != 0;
+}
+
 static float race_squeeze(void)
 {
     static float sq = -1.0f;
