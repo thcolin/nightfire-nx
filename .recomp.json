@@ -1,0 +1,37 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "James Bond 007: Nightfire",
+  "wikidata": "Q161188",
+  "system": "Xbox",
+  "type": "recomp",
+  "project": "nightfire-nx",
+  "status": "playable",
+  "targets": [
+    "Switch"
+  ],
+  "original": {
+    "region": "Europe",
+    "sha1": "796222e048be3595c323b4c6d9795107132dc4ca",
+    "files": [
+      {
+        "name": "Driving.xbe",
+        "sha1": "e0c41209d8979fcd03ac3d656be78759006023cb"
+      }
+    ]
+  },
+  "toolchain": "xboxrecomp",
+  "approach": "The game's x86 code translated to C ahead of time and compiled for the Switch, with the Xbox's system, sound and graphics rebuilt around it",
+  "maintainers": [
+    {
+      "name": "thcolin",
+      "link": "https://github.com/thcolin"
+    }
+  ],
+  "links": [
+    {
+      "label": "Nightfire-Recomp, the Windows port this one starts from",
+      "url": "https://github.com/stefredcore/Nightfire-Recomp"
+    }
+  ],
+  "notes": "SHA-1 values are those of default.xbe and Driving.xbe, extracted from the disc. Missions 1 and 2 played on the console; later missions and split-screen multiplayer were tried in the Linux build. Missions on foot slow down with the frame rate."
+}
